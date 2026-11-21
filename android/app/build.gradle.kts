@@ -36,8 +36,8 @@ android {
         applicationId = "com.rethinkandrevive1.golddustgardening"
         minSdk = 26
         targetSdk = 36
-        versionCode = 61
-        versionName = "61.0"
+        versionCode = 65
+        versionName = "65.0"
     }
 
     signingConfigs {

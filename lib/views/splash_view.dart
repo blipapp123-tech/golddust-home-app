@@ -20,52 +20,35 @@ class _SplashViewState extends State<SplashView> {
   @override
   void initState() {
     super.initState();
-
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await Future.delayed(const Duration(milliseconds: 500));
       await _requestAttPermissionIfNeeded();
-
+      if (!mounted) return;
       _checkLoginAndNavigate();
     });
   }
+
   Future<void> _requestAttPermissionIfNeeded() async {
     if (!Platform.isIOS) return;
-
     try {
       final status = await AppTrackingTransparency.trackingAuthorizationStatus;
-
       if (status == TrackingStatus.notDetermined) {
         await Future.delayed(const Duration(milliseconds: 700));
         await AppTrackingTransparency.requestTrackingAuthorization();
       }
     } catch (e) {
-      debugPrint("ATT permission request failed: $e");
+      debugPrint('ATT permission request failed: $e');
     }
   }
 
-
   Future<void> _checkLoginAndNavigate() async {
-    await Future.delayed(
-      const Duration(milliseconds: 1200),
-    );
-
-    final prefs =
-    await SharedPreferences.getInstance();
-
-    final isLoggedIn =
-        prefs.getBool('isLoggedIn') ?? false;
-
-    final userId =
-        prefs.getString('userId')?.trim() ?? '';
-
-    final maaliUserId =
-        prefs.getString('maaliUserId')?.trim() ?? '';
-
-    final bookingPhone =
-        prefs.getString('bookingPhone')?.trim() ?? '';
-
+    await Future.delayed(const Duration(milliseconds: 1200));
+    final prefs = await SharedPreferences.getInstance();
+    final isLoggedIn = prefs.getBool('isLoggedIn') ?? false;
+    final userId = prefs.getString('userId')?.trim() ?? '';
+    final maaliUserId = prefs.getString('maaliUserId')?.trim() ?? '';
+    final bookingPhone = prefs.getString('bookingPhone')?.trim() ?? '';
     String finalUserId = '';
-
     if (maaliUserId.isNotEmpty) {
       finalUserId = maaliUserId;
     } else if (userId.isNotEmpty) {
@@ -73,79 +56,39 @@ class _SplashViewState extends State<SplashView> {
     } else if (bookingPhone.isNotEmpty) {
       finalUserId = 'otp$bookingPhone';
     }
-
     if (!mounted) return;
 
-    // -------------------------------------------------
-    // LOGGED IN
-    // -------------------------------------------------
-
     if (isLoggedIn && finalUserId.isNotEmpty) {
-      final deepLinkHandled =
-      DeepLinkService.instance.setSession(
+      final deepLinkHandled = DeepLinkService.instance.setSession(
         loggedIn: true,
         userId: finalUserId,
       );
-
-      /*
-     * If Gold Dust was launched from something like:
-     *
-     * /my-visits
-     *
-     * DeepLinkService has already navigated.
-     *
-     * Do NOT send the customer back to Home.
-     */
       if (deepLinkHandled) {
-        debugPrint(
-          '🔗 Splash navigation handled by deep link',
-        );
-
+        debugPrint('🔗 Splash navigation handled by deep link');
         return;
       }
-
-      // Normal app launch
       Get.offAllNamed(
         AppRoutes.home,
         arguments: {
           'userId': finalUserId,
-          'isServiceAvailable': true,
-          'locationTitle': 'Noida',
-          'locationLine': 'Noida, Uttar Pradesh',
+          // Unknown until Home runs GPS + the existing Noida-sector check.
+          'isServiceAvailable': false,
+          'locationTitle': 'Detecting location...',
+          'locationLine': '',
           'locationMessage': '',
           'latitude': null,
           'longitude': null,
         },
       );
-
       return;
     }
 
-    // -------------------------------------------------
-    // NOT LOGGED IN
-    // -------------------------------------------------
-
-    final deepLinkHandled =
-    DeepLinkService.instance.setSession(
-      loggedIn: false,
-    );
-
-    /*
-   * DeepLinkService may already have opened Login
-   * while preserving the requested destination.
-   */
+    final deepLinkHandled = DeepLinkService.instance.setSession(loggedIn: false);
     if (deepLinkHandled) {
-      debugPrint(
-        '🔗 Deep link requires login',
-      );
-
+      debugPrint('🔗 Deep link requires login');
       return;
     }
-
-    // Normal logged-out app launch
-    Get.offAllNamed(
-      AppRoutes.login,
-    );
+    Get.offAllNamed(AppRoutes.login);
   }
 
   @override
@@ -170,9 +113,7 @@ class _SplashViewState extends State<SplashView> {
                       decoration: BoxDecoration(
                         color: Colors.white.withOpacity(0.12),
                         shape: BoxShape.circle,
-                        border: Border.all(
-                          color: Colors.white.withOpacity(0.20),
-                        ),
+                        border: Border.all(color: Colors.white.withOpacity(0.20)),
                       ),
                       child: const Icon(
                         Icons.local_florist_rounded,
@@ -182,9 +123,7 @@ class _SplashViewState extends State<SplashView> {
                     );
                   },
                 ),
-
                 const SizedBox(height: 18),
-
                 const Text(
                   'Gold Dust Gardening',
                   textAlign: TextAlign.center,
@@ -197,9 +136,7 @@ class _SplashViewState extends State<SplashView> {
                     letterSpacing: 0.2,
                   ),
                 ),
-
                 const SizedBox(height: 8),
-
                 Text(
                   'Expert Plant Care Solution',
                   textAlign: TextAlign.center,
@@ -212,9 +149,7 @@ class _SplashViewState extends State<SplashView> {
                     letterSpacing: 0.15,
                   ),
                 ),
-
                 const SizedBox(height: 34),
-
                 const SizedBox(
                   width: 26,
                   height: 26,

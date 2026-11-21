@@ -17,14 +17,11 @@ class DeepLinkService extends GetxService {
   final AppLinks _appLinks = AppLinks();
 
   StreamSubscription<Uri>? _subscription;
-
   Uri? _pendingUri;
 
   bool _sessionReady = false;
   bool _loggedIn = false;
-
   String _userId = '';
-
   bool _navigationReady = false;
 
   String? _lastHandledUrl;
@@ -33,32 +30,19 @@ class DeepLinkService extends GetxService {
   Future<void> initialize() async {
     debugPrint('🔗 DeepLinkService initializing');
 
-    /*
-     * Listen for links received while the application
-     * is already running or in the background.
-     */
     _subscription = _appLinks.uriLinkStream.listen(
       _receiveUri,
       onError: (Object error) {
-        debugPrint(
-          '❌ DeepLink stream error: $error',
-        );
+        debugPrint('❌ DeepLink stream error: $error');
       },
     );
 
-    /*
-     * Handle a link that launched the application
-     * from a completely terminated state.
-     */
     try {
       final Uri? initialUri =
       await _appLinks.getInitialLink();
 
       if (initialUri != null) {
-        debugPrint(
-          '🔗 Initial deep link: $initialUri',
-        );
-
+        debugPrint('🔗 Initial deep link: $initialUri');
         _receiveUri(initialUri);
       }
     } catch (error) {
@@ -68,31 +52,12 @@ class DeepLinkService extends GetxService {
     }
   }
 
-  /*
-   * main.dart calls this after GetMaterialApp has
-   * completed its first frame.
-   */
   void markNavigationReady() {
-    debugPrint(
-      '🔗 Deep link navigation is ready',
-    );
-
+    debugPrint('🔗 Deep link navigation is ready');
     _navigationReady = true;
-
     _processPendingUri();
   }
 
-  /*
-   * Splash/Login must call this once customer
-   * authentication has been resolved.
-   *
-   * Example:
-   *
-   * DeepLinkService.instance.setSession(
-   *   loggedIn: true,
-   *   userId: '12345',
-   * );
-   */
   bool setSession({
     required bool loggedIn,
     String userId = '',
@@ -109,63 +74,37 @@ class DeepLinkService extends GetxService {
     return _processPendingUri();
   }
 
-  /*
-   * Call this during logout.
-   */
   void clearSession() {
     _sessionReady = true;
     _loggedIn = false;
     _userId = '';
-
-    debugPrint(
-      '🔗 Deep link session cleared',
-    );
+    debugPrint('🔗 Deep link session cleared');
   }
 
-  bool get hasPendingDeepLink =>
-      _pendingUri != null;
+  bool get hasPendingDeepLink => _pendingUri != null;
 
-  String? get pendingPath =>
-      _pendingUri?.path;
+  String? get pendingPath => _pendingUri?.path;
 
   void _receiveUri(Uri uri) {
-    debugPrint(
-      '🔗 Deep link received: $uri',
-    );
+    debugPrint('🔗 Deep link received: $uri');
 
     if (!_isAllowedUri(uri)) {
-      debugPrint(
-        '⚠️ Rejected deep link: $uri',
-      );
-
+      debugPrint('⚠️ Rejected deep link: $uri');
       return;
     }
 
-    /*
-     * app_links may expose the cold-start URL through
-     * both the initial API and the stream.
-     *
-     * Prevent accidental double navigation.
-     */
     final now = DateTime.now();
     final url = uri.toString();
 
     if (_lastHandledUrl == url &&
         _lastHandledAt != null &&
-        now
-            .difference(_lastHandledAt!)
-            .inSeconds <
-            2) {
-      debugPrint(
-        '🔗 Duplicate deep link ignored',
-      );
-
+        now.difference(_lastHandledAt!).inSeconds < 2) {
+      debugPrint('🔗 Duplicate deep link ignored');
       return;
     }
 
     _lastHandledUrl = url;
     _lastHandledAt = now;
-
     _pendingUri = uri;
 
     _processPendingUri();
@@ -176,8 +115,7 @@ class DeepLinkService extends GetxService {
       return false;
     }
 
-    if (uri.host.toLowerCase() !=
-        _allowedHost) {
+    if (uri.host.toLowerCase() != _allowedHost) {
       return false;
     }
 
@@ -187,9 +125,7 @@ class DeepLinkService extends GetxService {
   bool _processPendingUri() {
     final uri = _pendingUri;
 
-    if (uri == null) {
-      return false;
-    }
+    if (uri == null) return false;
 
     if (!_navigationReady) {
       debugPrint('🔗 Waiting for navigation');
@@ -207,7 +143,6 @@ class DeepLinkService extends GetxService {
       '🔗 Processing deep-link path: $path',
     );
 
-    // Customer must log in first.
     if (!_loggedIn || _userId.isEmpty) {
       debugPrint(
         '🔗 Customer not logged in. Opening login.',
@@ -222,8 +157,7 @@ class DeepLinkService extends GetxService {
         );
       }
 
-      // Keep _pendingUri.
-      // It will continue after OTP login.
+      // Keep _pendingUri so the deep link continues after OTP login.
       return true;
     }
 
@@ -231,38 +165,62 @@ class DeepLinkService extends GetxService {
       case '/':
       case '/home':
         _pendingUri = null;
-
         Get.offAllNamed(
           AppRoutes.home,
           arguments: _homeArguments(),
         );
-
         return true;
 
       case '/my-visits':
         _pendingUri = null;
-
         Get.offAllNamed(
           AppRoutes.bookings,
-          arguments: {
-            'userId': _userId,
-          },
+          arguments: {'userId': _userId},
         );
-
         return true;
 
-    // We will activate these once their actual
-    // Flutter screens are registered.
-      case '/payment-history':
+      case '/subscription-details':
         _pendingUri = null;
 
+        final arguments = _homeArguments();
+        arguments['openSubscriptionDetails'] = true;
+
+        Get.offAllNamed(
+          AppRoutes.home,
+          arguments: arguments,
+        );
+        return true;
+
+      case '/book-expert':
+        _pendingUri = null;
+
+        final arguments = _homeArguments();
+        arguments['openBookExpert'] = true;
+
+        Get.offAllNamed(
+          AppRoutes.home,
+          arguments: arguments,
+        );
+        return true;
+
+      case '/reschedule-visit':
+        _pendingUri = null;
+
+        final arguments = _homeArguments();
+        arguments['openRescheduleVisit'] = true;
+
+        Get.offAllNamed(
+          AppRoutes.home,
+          arguments: arguments,
+        );
+        return true;
+
+      case '/payment-history':
+        _pendingUri = null;
         Get.offAllNamed(
           AppRoutes.paymentHistory,
-          arguments: {
-            'userId': _userId,
-          },
+          arguments: {'userId': _userId},
         );
-
         return true;
 
       case '/shop':
@@ -271,16 +229,13 @@ class DeepLinkService extends GetxService {
         debugPrint(
           '⚠️ Deep-link screen is not registered yet: $path',
         );
-
         return false;
 
       default:
         debugPrint(
           '⚠️ Unsupported deep-link path: $path',
         );
-
         _pendingUri = null;
-
         return false;
     }
   }
@@ -288,9 +243,7 @@ class DeepLinkService extends GetxService {
   String _normalizePath(String path) {
     var value = path.trim();
 
-    if (value.isEmpty) {
-      return '/';
-    }
+    if (value.isEmpty) return '/';
 
     while (value.length > 1 &&
         value.endsWith('/')) {
@@ -306,10 +259,8 @@ class DeepLinkService extends GetxService {
       'userId': _userId,
       'isServiceAvailable': true,
       'locationTitle': 'Noida',
-      'locationLine':
-      'Service available in your area',
-      'locationMessage':
-      'Service available in your area',
+      'locationLine': 'Service available in your area',
+      'locationMessage': 'Service available in your area',
     };
   }
 

@@ -35,6 +35,10 @@ class SubscriptionDetailsScreen extends StatefulWidget {
   final String Function(String dateStr) getVisitModificationCutoffText;
   final String Function(String bookingDate) getCutoffDateString;
 
+  // Used by the /reschedule-visit deep link. When true,
+  // this screen opens the next eligible visit's reschedule screen.
+  final bool autoOpenReschedule;
+
   const SubscriptionDetailsScreen({
     super.key,
     required this.booking,
@@ -53,6 +57,7 @@ class SubscriptionDetailsScreen extends StatefulWidget {
     required this.canModifyVisit,
     required this.getVisitModificationCutoffText,
     required this.getCutoffDateString,
+    this.autoOpenReschedule = false,
   });
 
   @override
@@ -77,6 +82,7 @@ class _SubscriptionDetailsScreenState extends State<SubscriptionDetailsScreen>
   Timer? _countdownTimer;
   Timer? _visitStatusRefreshTimer;
   bool _isVisitStatusRefreshing = false;
+  bool _autoRescheduleHandled = false;
   DateTime _now = DateTime.now();
 
   static const String _cancelPlanApiUrl = 'YOUR_CANCEL_PLAN_API_URL';
@@ -97,8 +103,22 @@ class _SubscriptionDetailsScreenState extends State<SubscriptionDetailsScreen>
     _cart = List<Map<String, dynamic>>.from(widget.cartItems);
     _booking = Map<String, dynamic>.from(widget.booking);
 
-    unawaited(_loadInitialPaymentData());
+    final initialLoad = _loadInitialPaymentData();
+    unawaited(initialLoad);
     unawaited(_refreshVisitStatuses());
+
+    if (widget.autoOpenReschedule) {
+      unawaited(
+        initialLoad.whenComplete(() {
+          if (!mounted) return;
+
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            _openRescheduleFromDeepLink();
+          });
+        }),
+      );
+    }
 
     // Task completion may happen from the Maali app while this screen is open.
     // Poll briefly so the visit status and progress update without reopening.
@@ -2240,6 +2260,104 @@ class _SubscriptionDetailsScreenState extends State<SubscriptionDetailsScreen>
 
 
 
+  void _openRescheduleFromDeepLink() {
+    if (_autoRescheduleHandled ||
+        !widget.autoOpenReschedule ||
+        !mounted) {
+      return;
+    }
+
+    _autoRescheduleHandled = true;
+
+    final visits = _buildScheduledVisits();
+
+    if (visits.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'No upcoming visit is currently available to reschedule.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    final today = DateTime(
+      DateTime.now().year,
+      DateTime.now().month,
+      DateTime.now().day,
+    );
+
+    int selectedIndex = -1;
+
+    for (int i = 0; i < visits.length; i++) {
+      final visit = visits[i];
+
+      if (visit['isFrozen'] == true) {
+        continue;
+      }
+
+      final selectedDate =
+      (visit['date'] ?? visit['dueDate'] ?? '')
+          .toString()
+          .trim();
+
+      if (selectedDate.isEmpty) {
+        continue;
+      }
+
+      final parsedDate = _parseVisitDate(selectedDate);
+
+      if (parsedDate == null) {
+        continue;
+      }
+
+      final visitDay = DateTime(
+        parsedDate.year,
+        parsedDate.month,
+        parsedDate.day,
+      );
+
+      if (visitDay.isBefore(today)) {
+        continue;
+      }
+
+      if (!_canRescheduleVisit(selectedDate)) {
+        continue;
+      }
+
+      selectedIndex = i;
+      break;
+    }
+
+    if (selectedIndex < 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'No upcoming visit is currently eligible for rescheduling.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    final selectedVisit = visits[selectedIndex];
+    final selectedDate =
+    (selectedVisit['date'] ?? selectedVisit['dueDate'] ?? '')
+        .toString()
+        .trim();
+
+    setState(() {
+      _selectedDateIndex = selectedIndex;
+    });
+
+    debugPrint(
+      '🔗 Subscription Details opening reschedule for $selectedDate',
+    );
+
+    _openRescheduleScreen(selectedDate);
+  }
+
   void _openRescheduleScreen(String selectedDate) {
     final canModify = _canRescheduleVisit(selectedDate);
 
@@ -3648,6 +3766,178 @@ class _SubscriptionDetailsScreenState extends State<SubscriptionDetailsScreen>
     );
   }
 
+  // Horticulturist details are resolved from the existing Zoho booking fields.
+  // The ID is used internally only; it is never shown to the customer.
+  Map<String, String>? _assignedHorticulturistDetails() {
+    final sources = <Map>[_booking];
+
+    final rawBooking = _booking['rawZohoBooking'];
+    if (rawBooking is Map) sources.add(rawBooking);
+
+    // BookingService may preserve original fields in nested booking records.
+    final rawBookings = _booking['rawZohoBookings'];
+    if (rawBookings is List) {
+      for (final item in rawBookings) {
+        if (item is Map) sources.add(item);
+      }
+    }
+
+    for (final source in sources) {
+      final id = (source['Supervisor_Assigned_ID'] ?? '')
+          .toString()
+          .trim()
+          .toUpperCase();
+      final rawName = (source['supervisorName'] ?? '')
+          .toString()
+          .trim()
+          .toLowerCase();
+
+      // Prefer assigned ID when available; use name only for older records
+      // where the ID was not delivered to the app.
+      final isBasant = id == 'KLS00002' ||
+          (id.isEmpty && rawName.contains('basant'));
+      final isVinay = id == 'KLS00003' ||
+          (id.isEmpty && rawName.contains('vinay'));
+
+      if (isBasant) {
+        return {
+          'name': 'Basant',
+          'phone': '9211238004',
+          'photo': 'https://supervisormaalitask.s3.ap-south-1.amazonaws.com/employee-docs/KLS00002/Basant_MugShot.png',
+        };
+      }
+      if (isVinay) {
+        return {
+          'name': 'Vinay',
+          'phone': '9211237008',
+          'photo': 'https://supervisormaalitask.s3.ap-south-1.amazonaws.com/employee-docs/KLS00003/Vinay_MugShot.png',
+        };
+      }
+    }
+    return null;
+  }
+
+  Future<void> _callHorticulturist(String phone) async {
+    final uri = Uri(scheme: 'tel', path: phone);
+    try {
+      final opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (!opened && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Unable to open the phone dialer.')),
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Unable to open the phone dialer.')),
+        );
+      }
+    }
+  }
+
+  Widget _assignedHorticulturistCard() {
+    final person = _assignedHorticulturistDetails();
+    if (person == null) return const SizedBox.shrink();
+
+    final photo = person['photo']!;
+    final phone = person['phone']!;
+
+    return LiquidGlassInstructionCard(
+      radius: 24,
+      minHeight: 92,
+      padding: const EdgeInsets.all(14),
+      child: Row(
+        children: [
+          Stack(
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(16),
+                child: Container(
+                  width: 58,
+                  height: 64,
+                  color: const Color(0xFFEAF8EF),
+                  child: Image.network(
+                    photo,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => const Icon(
+                      Icons.person_rounded,
+                      size: 34,
+                      color: _darkGreen,
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                right: -1,
+                bottom: -1,
+                child: Container(
+                  width: 20,
+                  height: 20,
+                  decoration: const BoxDecoration(
+                    color: _gold,
+                    shape: BoxShape.circle,
+                  ),
+                  child: const Icon(
+                    Icons.verified_rounded,
+                    size: 13,
+                    color: _darkGreen,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text(
+                  'ASSIGNED HORTICULTURIST',
+                  style: AppTextStyles.tiny.copyWith(
+                    letterSpacing: 1.2,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 5),
+                Text(
+                  person['name']!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: AppTextStyles.bodyLarge.copyWith(
+                    fontWeight: FontWeight.w800,
+                    color: _darkGreen,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                InkWell(
+                  onTap: () => _callHorticulturist(phone),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 3),
+                    child: Text(
+                      phone,
+                      style: AppTextStyles.chip.copyWith(
+                        fontWeight: FontWeight.w700,
+                        color: _darkGreen,
+                        decoration: TextDecoration.underline,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            tooltip: 'Call horticulturist',
+            onPressed: () => _callHorticulturist(phone),
+            icon: const Icon(Icons.call_rounded, size: 21, color: _darkGreen),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _enhanceNextVisitHeader(String bookingDate) {
     final countdownText =
     bookingDate.isEmpty ? 'No upcoming visit found' : _getProductOrderingCountdown(bookingDate);
@@ -4699,6 +4989,12 @@ class _SubscriptionDetailsScreenState extends State<SubscriptionDetailsScreen>
                 const SizedBox(height: 18),
               ],
               _assignedExpertCard(assignedMali),
+              // Temporarily hidden: Assigned Horticulturist card.
+              // Restore these lines when the feature is required again.
+              // if (_assignedHorticulturistDetails() != null) ...[
+              //   const SizedBox(height: 12),
+              //   _assignedHorticulturistCard(),
+              // ],
               const SizedBox(height: 22),
               if (isPlanExpired && !_hasRenewal) ...[
                 _renewalPreparingCard(),

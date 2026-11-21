@@ -46,23 +46,22 @@ class _AddProductsForNextVisitScreenState
 
   List<String> _categories = [];
   List<String> _subcategories = [];
+  List<String> _consumerSubcategories = [];
 
   String _selectedCategory = 'All';
   String _selectedSubcategory = 'All';
+  String _selectedConsumerSubcategory = 'All';
   String _searchQuery = '';
 
   PriceSortMode _priceSortMode = PriceSortMode.none;
 
   bool _isLoading = true;
   String? _errorMessage;
-  bool _showSubcategories = false;
   Timer? _timer;
   DateTime _now = DateTime.now();
 
   static const Color _darkGreen = Color(0xFF063F20);
   static const Color _gold = Color(0xFFFFB72B);
-  static List<Map<String, dynamic>> _cachedProducts = [];
-  static DateTime? _cachedAt;
 
   static const String _inventoryUrl =
       'https://t88ws5o070.execute-api.ap-south-1.amazonaws.com/fetchInventoryForBooking';
@@ -112,89 +111,46 @@ class _AddProductsForNextVisitScreenState
     return double.tryParse(value.toString()) ?? 0;
   }
 
-  bool? _parseAvailabilityValue(dynamic value) {
-    if (value == null) return null;
-
-    if (value is bool) return value;
-
-    if (value is num) return value != 0;
-
-    final normalized = value.toString().trim().toLowerCase();
-
-    if (const {
-      'true',
-      '1',
-      'yes',
-      'y',
-      'active',
-      'available',
-      'enabled',
-    }.contains(normalized)) {
-      return true;
-    }
-
-    if (const {
-      'false',
-      '0',
-      'no',
-      'n',
-      'inactive',
-      'unavailable',
-      'not available',
-      'disabled',
-      'archived',
-    }.contains(normalized)) {
-      return false;
-    }
-
-    return null;
+  int? _status(Map<String, dynamic> item) {
+    final raw = item['status'] ?? item['Status'];
+    if (raw is int) return raw;
+    if (raw is num && raw == raw.toInt()) return raw.toInt();
+    return int.tryParse(raw?.toString().trim() ?? '');
   }
 
-  bool _isProductAvailable(Map<String, dynamic> product) {
-    final explicitAvailability = _parseAvailabilityValue(
-      product['isAvailable'] ??
-          product['isActive'] ??
-          product['active'] ??
-          product['Active'],
-    );
-
-    if (explicitAvailability != null) {
-      return explicitAvailability;
-    }
-
-    final statusAvailability = _parseAvailabilityValue(
-      product['status'] ??
-          product['Status'] ??
-          product['productStatus'] ??
-          product['inventoryStatus'] ??
-          product['availabilityStatus'],
-    );
-
-    // Keep old records available when no active/inactive field exists.
-    return statusAvailability ?? true;
+  int _stock(Map<String, dynamic> item) {
+    final raw = item['availableQuantity'] ?? item['quantity'] ?? 0;
+    final stock = raw is num ? raw.toInt() : int.tryParse(raw.toString()) ?? 0;
+    return stock < 0 ? 0 : stock;
   }
 
-  bool _removeUnavailableCartItems(
-      List<Map<String, dynamic>> products,
-      ) {
-    final availabilityBySku = <String, bool>{};
+  bool _isProductAvailable(Map<String, dynamic> product) =>
+      _status(product) == 2 && _stock(product) > 0;
 
-    for (final product in products) {
-      final sku = (product['skuID'] ?? '').toString().trim();
-      if (sku.isNotEmpty) {
-        availabilityBySku[sku] = _isProductAvailable(product);
+  // The customer catalogue must contain status=2 only. This is also
+  // enforced here so an API accidentally returning admin inventory cannot
+  // expose products to customers.
+  bool _reconcileCart(List<Map<String, dynamic>> products) {
+    final bySku = <String, Map<String, dynamic>>{
+      for (final p in products) (p['skuID'] ?? '').toString(): p,
+    };
+    bool changed = false;
+    _cart.removeWhere((item) {
+      final product = bySku[(item['skuID'] ?? '').toString()];
+      final remove = product == null || _stock(product) == 0;
+      if (remove) changed = true;
+      return remove;
+    });
+    for (final item in _cart) {
+      final product = bySku[(item['skuID'] ?? '').toString()]!;
+      final currentQty = int.tryParse('${item['quantity'] ?? 0}') ?? 0;
+      final maxQty = _stock(product);
+      if (currentQty > maxQty) {
+        item['quantity'] = maxQty;
+        changed = true;
       }
     }
-
-    final previousLength = _cart.length;
-
-    _cart.removeWhere((item) {
-      final sku = (item['skuID'] ?? '').toString().trim();
-      return availabilityBySku.containsKey(sku) &&
-          availabilityBySku[sku] == false;
-    });
-
-    return previousLength != _cart.length;
+    return changed;
   }
 
   Future<void> _fetchProducts() async {
@@ -204,74 +160,57 @@ class _AddProductsForNextVisitScreenState
         _errorMessage = null;
       });
 
-      // TEMP: clear cache while fixing/debugging
-      _cachedProducts = [];
-      _cachedAt = null;
-
       final response = await http.get(Uri.parse(_inventoryUrl));
-
       if (response.statusCode != 200) {
-        throw Exception('Failed to load products');
+        throw Exception('Catalogue HTTP ${response.statusCode}');
       }
 
-      final List list = jsonDecode(response.body);
+      final decoded = jsonDecode(response.body);
+      // Supports existing raw-list API and an optional {items:[...]} API.
+      final List<dynamic> list = decoded is List
+          ? decoded
+          : decoded is Map && decoded['items'] is List
+          ? decoded['items'] as List<dynamic>
+          : throw const FormatException('Unexpected catalogue response');
 
-      final products = List<Map<String, dynamic>>.from(list)
-          .map(_normalizeInventoryProduct)
-          .where((p) => (p['title'] ?? '').toString().trim().isNotEmpty)
-          .toList();
-
-      products.sort(_sortByTitle);
-
-      final categorySet = products
-          .map((p) => (p['category'] ?? '').toString().trim())
-          .where((c) => c.isNotEmpty)
-          .toSet()
-          .toList();
-
-      categorySet.sort();
-
-      if (categorySet.remove('Plants')) {
-        categorySet.insert(0, 'Plants');
-      }
-
-      debugPrint('TOTAL PRODUCTS: ${products.length}');
-      debugPrint('CATEGORY LIST: $categorySet');
+      final products = list
+          .whereType<Map>()
+          .map((item) => _normalizeInventoryProduct(Map<String, dynamic>.from(item)))
+          .where((p) =>
+      _status(p) == 2 &&
+          (p['title'] ?? '').toString().trim().isNotEmpty &&
+          (p['skuID'] ?? '').toString().trim().isNotEmpty)
+          .toList()
+        ..sort(_sortByTitle);
 
       if (!mounted) return;
-
-      final removedUnavailableCartItems =
-      _removeUnavailableCartItems(products);
-
+      final cartChanged = _reconcileCart(products);
+      final otherCategories = products
+          .map((p) => (p['category'] ?? '').toString())
+          .where((c) => c.isNotEmpty && !_categoryOrder.contains(c))
+          .toSet()
+          .toList()..sort();
       setState(() {
         _products = products;
-        _categories = ['All', ...categorySet];
-
-        _selectedCategory = _categories.contains('Plants') ? 'Plants' : 'All';
-
+        _categories = [
+          for (final category in _categoryOrder)
+            if (products.any((p) => p['category'] == category)) category,
+          ...otherCategories,
+        ];
+        _selectedCategory = _categories.isNotEmpty ? _categories.first : 'All';
         _setupSubcategories(_selectedCategory);
         _applyFilters();
-
         _isLoading = false;
       });
-
-      if (removedUnavailableCartItems) {
+      if (cartChanged) {
         _syncCartToParent();
-
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'An unavailable product was removed from your cart.',
-            ),
-            backgroundColor: Colors.orange,
-          ),
-        );
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Cart updated to reflect current product availability.'),
+        ));
       }
     } catch (e) {
-      debugPrint('Inventory fetch error: $e');
-
+      debugPrint('Catalogue fetch error: $e');
       if (!mounted) return;
-
       setState(() {
         _isLoading = false;
         _errorMessage = 'Unable to load products. Please try again.';
@@ -279,162 +218,96 @@ class _AddProductsForNextVisitScreenState
     }
   }
 
-  Map<String, dynamic> _normalizeInventoryProduct(
-      Map<String, dynamic> raw,
-      ) {
-    final title = (raw['title'] ??
-        raw['Title'] ??
-        raw['name'] ??
-        raw['Name'] ??
-        raw['itemName'] ??
-        raw['Item_Name'] ??
-        raw['productName'] ??
-        '')
-        .toString();
-
-    final category = (raw['category'] ??
-        raw['Category'] ??
-        raw['productCategory'] ??
-        raw['Product_Category'] ??
-        '')
-        .toString()
-        .trim();
-
-    final subcategory = (raw['subcategory'] ??
-        raw['subCategory'] ??
-        raw['Subcategory'] ??
-        raw['Sub_Category'] ??
-        '')
-        .toString()
-        .trim();
-
-    final skuID = (raw['skuID'] ??
-        raw['skuId'] ??
-        raw['SKU'] ??
-        raw['sku'] ??
-        raw['itemID'] ??
-        raw['Item_ID'] ??
-        raw['id'] ??
-        title)
-        .toString();
-
-    final price = raw['price'] ??
-        raw['Price'] ??
-        raw['sellingPrice'] ??
-        raw['Selling_Price'] ??
-        raw['rate'] ??
-        raw['Rate'] ??
-        0;
-
-    final image = (raw['Image_1'] ??
-        raw['imageUrl'] ??
-        raw['imageURL'] ??
-        raw['image'] ??
-        raw['Image'] ??
-        '')
-        .toString();
-
-    final status = (raw['status'] ??
-        raw['Status'] ??
-        raw['productStatus'] ??
-        raw['inventoryStatus'] ??
-        '')
-        .toString()
-        .trim();
-
-    final explicitAvailability = _parseAvailabilityValue(
-      raw['isAvailable'] ??
-          raw['isActive'] ??
-          raw['active'] ??
-          raw['Active'],
-    );
-
-    final statusAvailability = _parseAvailabilityValue(
-      status.isNotEmpty ? status : raw['availabilityStatus'],
-    );
-
-    final isAvailable =
-        explicitAvailability ?? statusAvailability ?? true;
+  Map<String, dynamic> _normalizeInventoryProduct(Map<String, dynamic> raw) {
+    String value(List<String> keys) {
+      for (final key in keys) {
+        if (raw[key] != null) return raw[key].toString().trim();
+      }
+      return '';
+    }
 
     return {
       ...raw,
-      'title': title,
-      'skuID': skuID,
-      'price': price,
-      'Image_1': image,
-      'category': category,
-      'subcategory': subcategory,
-      'status': status.isNotEmpty
-          ? status
-          : (isAvailable ? 'Active' : 'Inactive'),
-      'isAvailable': isAvailable,
-      'availabilityStatus':
-      isAvailable ? 'Available' : 'Not available',
+      'title': value(['title', 'Title', 'name', 'Name', 'itemName', 'productName']),
+      'skuID': value(['skuID', 'skuId', 'SKU', 'sku', 'itemID', 'id']),
+      'price': raw['price'] ?? raw['Price'] ?? raw['sellingPrice'] ?? raw['rate'] ?? 0,
+      'Image_1': value(['Image_1', 'imageUrl', 'imageURL', 'image']),
+      'category': value(['category', 'Category']),
+      'subcategory': value(['subcategory', 'subCategory', 'Subcategory']),
+      'consumerSubcategory': value([
+        'consumerSubcategory', 'ConsumerSubcategory', 'consumer_subcategory'
+      ]),
+      'status': _status(raw),
+      'availableQuantity': _stock(raw),
     };
   }
 
-  void _setupCategories() {
-    final categorySet = <String>{};
+  static const _categoryOrder = [
+    'Plants', 'Pots & Planters', 'Gardening Essentials', 'Gardening Tools'
+  ];
 
-    for (final product in _products) {
-      final category = (product['category'] ?? '').toString().trim();
-      if (category.isNotEmpty) {
-        categorySet.add(category);
-      }
-    }
+  static const Map<String, List<String>> _subcategoryOrder = {
+    'Plants': ['Indoor', 'Outdoor', 'Creepers', 'Herbs & Veggies', 'Seeds'],
+    'Pots & Planters': [
+      'Ceramic Pots', 'FRP Pots', 'Metal', 'Plastic', 'Terracotta', 'Grow Bags'
+    ],
+    'Gardening Essentials': [
+      'Coir Products', 'Watering Cans', 'Plant Stands',
+      'Potting Mix', 'Miscellaneous'
+    ],
+  };
 
-    final sorted = categorySet.toList()..sort();
-
-    if (sorted.remove('Plants')) {
-      sorted.insert(0, 'Plants');
-    }
-
-    _categories = ['All', ...sorted];
-  }
+  static const Map<String, List<String>> _thirdLevelOrder = {
+    'Indoor': ['Table Top (Small)', 'Floor XL Plants'],
+    'Outdoor': ['Foliage', 'Flowering', 'Seasonal'],
+  };
 
   void _setupSubcategories(String category) {
-    final subcategorySet = <String>{};
-
-    for (final product in _products) {
-      final productCategory = (product['category'] ?? '').toString().trim();
-      final sub = (product['subcategory'] ?? '').toString().trim();
-
-      if (sub.isEmpty) continue;
-
-      if (category == 'All' || productCategory == category) {
-        subcategorySet.add(sub);
-      }
-    }
-
-    final sorted = subcategorySet.toList()..sort();
-
-    _subcategories = ['All', ...sorted];
+    final available = _products
+        .where((p) => p['category'] == category)
+        .map((p) => (p['subcategory'] ?? '').toString())
+        .where((s) => s.isNotEmpty)
+        .toSet();
+    final ordering = _subcategoryOrder[category] ?? const <String>[];
+    _subcategories = [
+      'All',
+      ...ordering.where(available.contains),
+      ...(available.difference(ordering.toSet()).toList()..sort()),
+    ];
     _selectedSubcategory = 'All';
+    _setupConsumerSubcategories();
+  }
+
+  void _setupConsumerSubcategories() {
+    final available = _products
+        .where((p) =>
+    p['category'] == _selectedCategory &&
+        (_selectedSubcategory == 'All' ||
+            p['subcategory'] == _selectedSubcategory))
+        .map((p) => (p['consumerSubcategory'] ?? '').toString())
+        .where((s) => s.isNotEmpty)
+        .toSet();
+    final ordering = _thirdLevelOrder[_selectedSubcategory] ?? const <String>[];
+    _consumerSubcategories = [
+      'All',
+      ...ordering.where(available.contains),
+      ...(available.difference(ordering.toSet()).toList()..sort()),
+    ];
+    _selectedConsumerSubcategory = 'All';
   }
 
   void _applyCategoryFilter(String category) {
     setState(() {
-      if (_selectedCategory == category) {
-        _showSubcategories = !_showSubcategories;
-      } else {
-        _selectedCategory = category;
-        _setupSubcategories(category);
-        _showSubcategories = true;
-      }
-
-      _selectedSubcategory = 'All';
+      _selectedCategory = category;
+      _setupSubcategories(category);
       _applyFilters();
     });
-  }
-
-  double _chipWidth(String text) {
-    final calculated = 34 + (text.length * 8.5);
-    return calculated.clamp(86.0, 190.0);
   }
 
   void _applySubcategoryFilter(String subcategory) {
     setState(() {
       _selectedSubcategory = subcategory;
+      _setupConsumerSubcategories();
       _applyFilters();
     });
   }
@@ -447,45 +320,31 @@ class _AddProductsForNextVisitScreenState
   }
 
   void _applyFilters() {
-    List<Map<String, dynamic>> tempList;
-
-    if (_selectedCategory == 'All') {
-      tempList = List<Map<String, dynamic>>.from(_products);
-    } else {
-      tempList = _products
-          .where((p) => (p['category'] ?? '').toString() == _selectedCategory)
-          .toList();
-    }
-
-    if (_selectedSubcategory != 'All') {
-      tempList = tempList
-          .where((p) =>
-      (p['subcategory'] ?? '').toString() == _selectedSubcategory)
-          .toList();
-    }
-
-    if (_searchQuery.isNotEmpty) {
-      tempList = tempList.where((product) {
-        final title = (product['title'] ?? '').toString().toLowerCase();
-        final category = (product['category'] ?? '').toString().toLowerCase();
-        final subcategory =
-        (product['subcategory'] ?? '').toString().toLowerCase();
-
-        return title.contains(_searchQuery) ||
-            category.contains(_searchQuery) ||
-            subcategory.contains(_searchQuery);
-      }).toList();
-    }
+    // Search globally across the catalogue (Blinkit-style); browsing uses
+    // the selected category, rail subcategory and optional third level.
+    var filtered = _products.where((product) {
+      if (_searchQuery.isNotEmpty) {
+        return [
+          'title', 'skuID', 'category', 'subcategory', 'consumerSubcategory'
+        ].any((key) =>
+            (product[key] ?? '').toString().toLowerCase().contains(_searchQuery));
+      }
+      if (product['category'] != _selectedCategory) return false;
+      if (_selectedSubcategory != 'All' &&
+          product['subcategory'] != _selectedSubcategory) return false;
+      if (_selectedConsumerSubcategory != 'All' &&
+          product['consumerSubcategory'] != _selectedConsumerSubcategory) return false;
+      return true;
+    }).toList();
 
     if (_priceSortMode == PriceSortMode.lowToHigh) {
-      tempList.sort((a, b) => _toPrice(a['price']).compareTo(_toPrice(b['price'])));
+      filtered.sort((a, b) => _toPrice(a['price']).compareTo(_toPrice(b['price'])));
     } else if (_priceSortMode == PriceSortMode.highToLow) {
-      tempList.sort((a, b) => _toPrice(b['price']).compareTo(_toPrice(a['price'])));
+      filtered.sort((a, b) => _toPrice(b['price']).compareTo(_toPrice(a['price'])));
     } else {
-      tempList.sort(_sortByTitle);
+      filtered.sort(_sortByTitle);
     }
-
-    _filteredProducts = tempList;
+    _filteredProducts = filtered;
   }
 
   DateTime? _parseVisitDate(String dateStr) {
@@ -575,49 +434,34 @@ class _AddProductsForNextVisitScreenState
   }
 
   void _updateQty(Map<String, dynamic> product, int delta) {
-    final isAvailable = _isProductAvailable(product);
-
-    // An unavailable item can never be added or increased.
-    if (!isAvailable && delta > 0) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            '${product['title'] ?? 'This product'} is currently not available.',
-          ),
-          backgroundColor: Colors.red,
-        ),
-      );
-      return;
-    }
-
     if (!_isOrderingOpen()) {
       _showOrderingClosedMessage();
       return;
     }
+    final stock = _stock(product);
+    final current = _qtyOf((product['skuID'] ?? '').toString());
+    if (delta > 0 && (_status(product) != 2 || current >= stock)) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(stock == 0
+            ? 'OUT OF STOCK'
+            : 'Only $stock units available for this product.'),
+      ));
+      return;
+    }
 
     setState(() {
-      final index = _cart.indexWhere(
-            (item) => item['skuID'] == product['skuID'],
-      );
-
+      final index = _cart.indexWhere((item) => item['skuID'] == product['skuID']);
       if (index == -1 && delta > 0) {
-        _cart.add({
-          ...product,
-          'quantity': 1,
-        });
+        _cart.add({...product, 'quantity': 1});
       } else if (index != -1) {
-        final currentQty =
-            int.tryParse((_cart[index]['quantity'] ?? 1).toString()) ?? 1;
-        final nextQty = currentQty + delta;
-
-        if (nextQty <= 0) {
+        final next = current + delta;
+        if (next <= 0) {
           _cart.removeAt(index);
-        } else if (isAvailable) {
-          _cart[index]['quantity'] = nextQty;
+        } else {
+          _cart[index]['quantity'] = next;
         }
       }
     });
-
     _syncCartToParent();
   }
 
@@ -1037,97 +881,134 @@ class _AddProductsForNextVisitScreenState
 
   Widget _categoryBar() {
     if (_categories.isEmpty) return const SizedBox.shrink();
-
     return SizedBox(
-      height: 38,
+      height: 46,
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
         itemCount: _categories.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 8),
+        separatorBuilder: (_, __) => const SizedBox(width: 9),
         itemBuilder: (_, index) {
           final category = _categories[index];
-          final selected = _selectedCategory == category;
-
-          return GestureDetector(
-            onTap: () => _applyCategoryFilter(category),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-              constraints: const BoxConstraints(minWidth: 64),
-              decoration: BoxDecoration(
-                color: selected
-                    ? _gold.withValues(alpha: 0.22)
-                    : Colors.grey.withValues(alpha: 0.10),
-                borderRadius: BorderRadius.circular(19),
-                border: Border.all(
-                  color: selected
-                      ? _gold
-                      : AppColors.primaryColor.withValues(alpha: 0.08),
-                ),
-              ),
-              alignment: Alignment.center,
-              child: Text(
-                category,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: AppTextStyles.caption.copyWith(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w800,
-                  color: selected ? _gold : _darkGreen,
-                ),
-              ),
-            ),
+          final selected = category == _selectedCategory && _searchQuery.isEmpty;
+          return ActionChip(
+            onPressed: () {
+              _searchController.clear();
+              _applyCategoryFilter(category);
+            },
+            backgroundColor: selected ? _gold.withValues(alpha: 0.25) : Colors.white,
+            side: BorderSide(color: selected ? _gold : Colors.grey.shade300),
+            label: Text(category, style: TextStyle(
+              fontSize: 12, fontWeight: FontWeight.w700,
+              color: _darkGreen,
+            )),
           );
         },
       ),
     );
   }
 
-  Widget _subcategoryBar() {
-    if (!_showSubcategories || _subcategories.isEmpty) {
+  Widget _thirdLevelBar() {
+    if (_selectedSubcategory == 'All' || _consumerSubcategories.length <= 1) {
       return const SizedBox.shrink();
     }
-
     return SizedBox(
-      height: 34,
+      height: 41,
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
-        itemCount: _subcategories.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 8),
+        itemCount: _consumerSubcategories.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 6),
         itemBuilder: (_, index) {
-          final subcategory = _subcategories[index];
-          final selected = _selectedSubcategory == subcategory;
+          final name = _consumerSubcategories[index];
+          final selected = name == _selectedConsumerSubcategory;
+          return ChoiceChip(
+            selected: selected,
+            onSelected: (_) => setState(() {
+              _selectedConsumerSubcategory = name;
+              _applyFilters();
+            }),
+            selectedColor: _gold.withValues(alpha: 0.25),
+            label: Text(name, style: const TextStyle(fontSize: 11)),
+          );
+        },
+      ),
+    );
+  }
 
-          return GestureDetector(
-            onTap: () {
-              setState(() {
-                _selectedSubcategory = subcategory;
-                _applyFilters();
-              });
-            },
+  // Pick a real catalogue image for each rail category, preferring an
+  // in-stock product. No separate category-image data is required.
+  String _subcategoryThumbnail(String subcategory) {
+    final matching = _products.where((product) =>
+    product['category'] == _selectedCategory &&
+        (subcategory == 'All' || product['subcategory'] == subcategory) &&
+        (product['Image_1'] ?? '').toString().trim().isNotEmpty);
+    for (final product in matching) {
+      if (_stock(product) > 0) return product['Image_1'].toString();
+    }
+    return matching.isEmpty ? '' : matching.first['Image_1'].toString();
+  }
+
+  Widget _subcategoryRail() {
+    if (_subcategories.length <= 1) return const SizedBox.shrink();
+    return Container(
+      width: 88,
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FAF8),
+        border: Border(right: BorderSide(color: Colors.grey.shade200)),
+      ),
+      child: ListView.builder(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        itemCount: _subcategories.length,
+        itemBuilder: (_, index) {
+          final name = _subcategories[index];
+          final selected = name == _selectedSubcategory;
+          final thumbnail = _subcategoryThumbnail(name);
+          return InkWell(
+            onTap: () => _applySubcategoryFilter(name),
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              constraints: const BoxConstraints(minWidth: 54),
+              constraints: const BoxConstraints(minHeight: 91),
+              padding: const EdgeInsets.fromLTRB(4, 7, 4, 8),
               decoration: BoxDecoration(
-                color: selected
-                    ? _gold.withValues(alpha: 0.16)
-                    : Colors.grey.withValues(alpha: 0.08),
-                borderRadius: BorderRadius.circular(17),
-                border: Border.all(
-                  color: selected
-                      ? _gold
-                      : AppColors.primaryColor.withValues(alpha: 0.06),
-                ),
+                color: selected ? _gold.withValues(alpha: 0.16) : null,
+                border: Border(left: BorderSide(
+                  color: selected ? _gold : Colors.transparent, width: 3,
+                )),
               ),
-              alignment: Alignment.center,
-              child: Text(
-                subcategory,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: AppTextStyles.caption.copyWith(
-                  fontSize: 10.5,
-                  fontWeight: FontWeight.w700,
-                  color: selected ? _gold : _darkGreen,
-                ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: Container(
+                      width: 48,
+                      height: 48,
+                      color: Colors.white,
+                      child: thumbnail.isEmpty
+                          ? const Icon(Icons.local_florist_outlined,
+                          size: 23, color: _darkGreen)
+                          : Image.network(
+                        thumbnail,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) => const Icon(
+                          Icons.local_florist_outlined,
+                          size: 23, color: _darkGreen,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 5),
+                  Text(
+                    name,
+                    textAlign: TextAlign.center,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 10,
+                      height: 1.12,
+                      color: _darkGreen,
+                      fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                    ),
+                  ),
+                ],
               ),
             ),
           );
@@ -1271,54 +1152,57 @@ class _AddProductsForNextVisitScreenState
         body: Column(
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(18, 0, 18, 8),
-              child: Column(
-                children: [
-                  Row(
-                    children: [
-                      Expanded(child: _searchBar()),
-                      const SizedBox(width: 12),
-                      _sortByPriceButton(),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  _categoryBar(),
-                  if (_showSubcategories && _subcategories.isNotEmpty) ...[
-                    const SizedBox(height: 8),
-                    _subcategoryBar(),
-                  ],
-                ],
-              ),
+              padding: const EdgeInsets.fromLTRB(14, 4, 14, 6),
+              child: Column(children: [
+                Row(children: [
+                  Expanded(child: _searchBar()),
+                  const SizedBox(width: 10),
+                  _sortByPriceButton(),
+                ]),
+                const SizedBox(height: 6),
+                _categoryBar(),
+                if (_searchQuery.isEmpty) _thirdLevelBar(),
+              ]),
             ),
             Expanded(
               child: _isLoading
                   ? _buildProductLoadingSkeleton()
-                  : _filteredProducts.isEmpty
+                  : _errorMessage != null
                   ? _emptyProductsState()
-                  : GridView.builder(
-                padding: const EdgeInsets.fromLTRB(18, 8, 18, 24),
-                itemCount: _filteredProducts.length,
-                gridDelegate:
-                const SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 2,
-                  mainAxisSpacing: 14,
-                  crossAxisSpacing: 14,
-                  childAspectRatio: 0.65,
-                ),
-                itemBuilder: (_, index) {
-                  final product = _filteredProducts[index];
-                  final qty = _qtyOf(product['skuID'] ?? '');
-
-                  return _ProductTile(
-                    product: product,
-                    qty: qty,
-                    isAvailable: _isProductAvailable(product),
-                    onAdd: () => _updateQty(product, 1),
-                    onRemove: () => _updateQty(product, -1),
-                    onImageTap: () => _openImagePreview(product),
+                  : Row(children: [
+                if (_searchQuery.isEmpty) _subcategoryRail(),
+                Expanded(child: _filteredProducts.isEmpty
+                    ? _emptyProductsState()
+                    : LayoutBuilder(builder: (context, constraints) {
+                  // Compact 2-column layout on phones: roughly
+                  // four products visible across two rows.
+                  final columns = constraints.maxWidth >= 700 ? 4
+                      : constraints.maxWidth >= 490 ? 3 : 2;
+                  final tileHeight = columns == 2 ? 213.0 : 228.0;
+                  return GridView.builder(
+                    padding: const EdgeInsets.fromLTRB(7, 5, 7, 18),
+                    itemCount: _filteredProducts.length,
+                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: columns,
+                      mainAxisSpacing: 8,
+                      crossAxisSpacing: 8,
+                      mainAxisExtent: tileHeight,
+                    ),
+                    itemBuilder: (_, index) {
+                      final product = _filteredProducts[index];
+                      final qty = _qtyOf((product['skuID'] ?? '').toString());
+                      return _ProductTile(
+                        product: product,
+                        qty: qty,
+                        isAvailable: _isProductAvailable(product),
+                        onAdd: () => _updateQty(product, 1),
+                        onRemove: () => _updateQty(product, -1),
+                        onImageTap: () => _openImagePreview(product),
+                      );
+                    },
                   );
-                },
-              ),
+                })),
+              ]),
             ),
           ],
         ),
@@ -1390,11 +1274,11 @@ class _ProductTile extends StatelessWidget {
     final subcategory = (product['subcategory'] ?? '').toString();
 
     return LiquidGlassInstructionCard(
-      radius: 24,
+      radius: 18,
       minHeight: 0,
       padding: EdgeInsets.zero,
       child: Padding(
-        padding: const EdgeInsets.all(10),
+        padding: const EdgeInsets.all(7),
         child: Stack(
           children: [
             Column(
@@ -1405,7 +1289,7 @@ class _ProductTile extends StatelessWidget {
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(16),
                     child: Container(
-                      height: 108,
+                      height: 91,
                       width: double.infinity,
                       color: const Color(0xFFF8F8F8),
                       child: Stack(
@@ -1444,7 +1328,7 @@ class _ProductTile extends StatelessWidget {
                                   borderRadius: BorderRadius.circular(12),
                                 ),
                                 child: const Text(
-                                  'NOT AVAILABLE',
+                                  'OUT OF STOCK',
                                   style: TextStyle(
                                     color: Colors.white,
                                     fontSize: 8,
@@ -1474,14 +1358,14 @@ class _ProductTile extends StatelessWidget {
                     ),
                   ),
                 ),
-                const SizedBox(height: 9),
+                const SizedBox(height: 6),
                 Text(
                   title,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: AppTextStyles.chip.copyWith(
-                    fontSize: 11,
-                    height: 1.18,
+                    fontSize: 10.5,
+                    height: 1.12,
                     fontWeight: FontWeight.w800,
                     color: _darkGreen,
                   ),
@@ -1520,7 +1404,7 @@ class _ProductTile extends StatelessWidget {
                   borderRadius: BorderRadius.circular(16),
                 ),
                 child: Text(
-                  'Not available',
+                  'Out of stock',
                   style: AppTextStyles.tiny.copyWith(
                     color: Colors.grey.shade700,
                     fontSize: 9,
@@ -1600,3 +1484,4 @@ class _ProductTile extends StatelessWidget {
     );
   }
 }
+

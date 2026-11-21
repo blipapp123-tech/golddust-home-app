@@ -1,5 +1,7 @@
+
 import 'dart:async';
 import 'privacy_policy_screen.dart';
+import 'payment_history_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -323,6 +325,15 @@ class _ProfileScreenState extends State<ProfileScreen> {
     );
   }
 
+  void _openPaymentHistoryPage() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => PaymentHistoryScreen(userId: widget.userId),
+      ),
+    );
+  }
+
   void _openPrivacyPolicyPage() {
     Navigator.push(
       context,
@@ -381,6 +392,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       icon: Icons.info_outline_rounded,
                       title: 'About us',
                       onTap: () => _openWebPage(_aboutUrl),
+                    ),
+                    _divider(),
+                    _profileRow(
+                      icon: Icons.receipt_long_rounded,
+                      title: 'Payment History',
+                      onTap: _openPaymentHistoryPage,
                     ),
                     _divider(),
                     _profileRow(

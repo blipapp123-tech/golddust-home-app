@@ -3,11 +3,12 @@ import 'package:geocoding/geocoding.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:get/get.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
-
+import 'package:shared_preferences/shared_preferences.dart';
 import '../app/app_text_styles.dart';
 import '../widgets/liquid_glass_instruction_card.dart';
 import '../app/app_constants.dart';
 import '../app/routes.dart';
+import '../services/consumer_service_area.dart';
 
 class ConfirmLocationMapScreen extends StatefulWidget {
   final String userId;
@@ -33,7 +34,7 @@ class _ConfirmLocationMapScreenState extends State<ConfirmLocationMapScreen> {
 
   bool _isLoading = true;
   bool _isResolvingAddress = false;
-
+  bool _manualPinSelected = true;
   LatLng? _currentLatLng;
   LatLng? _selectedLatLng;
 
@@ -121,21 +122,31 @@ class _ConfirmLocationMapScreenState extends State<ConfirmLocationMapScreen> {
     );
   }
 
-  Future<void> _loadCurrentLocation() async {
-    try {
-      setState(() {
-        _isLoading = true;
-      });
 
-      final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+  Future<void> _loadCurrentLocation() async {
+    if (!mounted) return;
+
+    setState(() {
+      _isLoading = true;
+    });
+
+    try {
+      // Step 1: Check whether device location is enabled.
+      final serviceEnabled =
+      await Geolocator.isLocationServiceEnabled();
 
       if (!serviceEnabled) {
-        _showSnack('Please enable location services.');
-        setState(() => _isLoading = false);
+        debugPrint(
+          '⚠️ GPS disabled. Switching to manual map selection.',
+        );
+
+        _useManualMapFallback();
         return;
       }
 
-      LocationPermission permission = await Geolocator.checkPermission();
+      // Step 2: Check location permission.
+      LocationPermission permission =
+      await Geolocator.checkPermission();
 
       if (permission == LocationPermission.denied) {
         permission = await Geolocator.requestPermission();
@@ -143,43 +154,109 @@ class _ConfirmLocationMapScreenState extends State<ConfirmLocationMapScreen> {
 
       if (permission == LocationPermission.denied ||
           permission == LocationPermission.deniedForever) {
-        _showSnack('Location permission is required.');
-        setState(() => _isLoading = false);
+        debugPrint(
+          '⚠️ Location permission denied. '
+              'Switching to manual map selection.',
+        );
+
+        _useManualMapFallback();
         return;
       }
 
-      // ignore: deprecated_member_use
+      // Step 3: Detect actual GPS location.
+      // Timeout prevents the map from loading indefinitely.
       final position = await Geolocator.getCurrentPosition(
         desiredAccuracy: LocationAccuracy.high,
+        timeLimit: const Duration(seconds: 15),
       );
-
-      final latLng = LatLng(position.latitude, position.longitude);
 
       if (!mounted) return;
 
+      final latLng = LatLng(
+        position.latitude,
+        position.longitude,
+      );
+
+      debugPrint('========== GPS LOCATION ==========');
+      debugPrint('Latitude: ${position.latitude}');
+      debugPrint('Longitude: ${position.longitude}');
+      debugPrint('Accuracy: ${position.accuracy} metres');
+
+      final distance = ConsumerServiceArea.distanceKm(
+        position.latitude,
+        position.longitude,
+      );
+
+      final serviceAvailable =
+      ConsumerServiceArea.isServiceAvailable(
+        position.latitude,
+        position.longitude,
+      );
+
+      debugPrint(
+        'Distance from Sector 108: '
+            '${distance.toStringAsFixed(2)} km',
+      );
+
+      debugPrint(
+        'Service available: $serviceAvailable',
+      );
+
+      debugPrint('==================================');
+
+      // Step 4: Update map location.
       setState(() {
         _currentLatLng = latLng;
         _selectedLatLng = latLng;
         _isLoading = false;
       });
 
+      // Step 5: Move map camera.
       await _moveCameraTo(latLng);
+
+      // Step 6: Resolve readable address.
       await _resolveAddress(latLng);
-    } catch (e) {
-      debugPrint('❌ _loadCurrentLocation error: $e');
+
+    } catch (e, stackTrace) {
+      debugPrint('❌ _loadCurrentLocation failed: $e');
+      debugPrintStack(stackTrace: stackTrace);
 
       if (!mounted) return;
 
-      setState(() {
-        _isLoading = false;
-        _selectedLatLng ??= _defaultNoidaLatLng;
-        _locationTitle = 'Selected location';
-        _locationLine = 'Unable to fetch current location';
-      });
+      // GPS errors must not prevent manual location selection.
+      _useManualMapFallback();
 
-      _showSnack('Unable to fetch your current location.');
+      _showSnack(
+        'Unable to detect your location. '
+            'Move the map to select your address.',
+      );
     }
   }
+
+
+
+
+  void _useManualMapFallback() {
+    if (!mounted) return;
+
+    final fallback = _selectedLatLng ?? _defaultNoidaLatLng;
+
+    setState(() {
+      _currentLatLng = null;
+      _selectedLatLng = fallback;
+      _isLoading = false;
+      _isResolvingAddress = false;
+      _locationTitle = 'Select your address';
+      _locationLine = 'Move the map to your service address';
+    });
+
+    debugPrint(
+      'Manual location selection enabled at '
+          '${fallback.latitude}, ${fallback.longitude}',
+    );
+  }
+
+
 
   Future<void> _goToCurrentLocation() async {
     if (_currentLatLng == null) {
@@ -277,137 +354,8 @@ class _ConfirmLocationMapScreenState extends State<ConfirmLocationMapScreen> {
     return parts.join(', ');
   }
 
-  String _normalizeLocationText(String value) {
-    return value
-        .toLowerCase()
-        .replaceAll(RegExp(r'[\-_/,.]+'), ' ')
-        .replaceAll(RegExp(r'\s+'), ' ')
-        .trim();
-  }
 
-  bool _containsAllowedNoidaSector(String text) {
-    final normalizedText = _normalizeLocationText(text);
-
-    final allowedBaseSectors = <String>{
-      '29',
-      '39',
-      '44',
-      '45',
-      '46',
-      '47',
-      '48',
-      '49',
-      '50',
-      '76',
-      '77',
-      '79',
-      '80',
-      '81',
-      '82',
-      '83',
-      '86',
-      '87',
-      '88',
-      '90',
-      '92',
-      '93',
-      '94',
-      '96',
-      '98',
-      '99',
-      '100',
-      '101',
-      '104',
-      '105',
-      '107',
-      '108',
-      '110',
-      '115',
-      '117',
-      '119',
-      '120',
-      '127',
-      '128',
-      '129',
-      '131',
-      '132',
-      '133',
-      '134',
-      '135',
-      '136',
-      '137',
-      '140',
-      '142',
-      '143',
-      '144',
-      '163',
-      '168',
-    };
-
-    for (final sector in allowedBaseSectors) {
-      final patterns = [
-        // Sector 137, Sector-137, Sector 137A, Sector 137 B, Sector-137-C
-        RegExp(r'\bsector\s+' + RegExp.escape(sector) + r'\s*[a-z]?\b'),
-
-        // Sec 137, Sec 137A, Sec 137 B
-        RegExp(r'\bsec\s+' + RegExp.escape(sector) + r'\s*[a-z]?\b'),
-
-        // Sector 137 Block A / Sector 137 Extension / Sector 137 Pocket A
-        RegExp(
-          r'\bsector\s+' +
-              RegExp.escape(sector) +
-              r'\s+(block|pocket|extension|ext|part|phase)\s*[a-z0-9]*\b',
-        ),
-
-        // Sec 137 Block A / Sec 137 Extension
-        RegExp(
-          r'\bsec\s+' +
-              RegExp.escape(sector) +
-              r'\s+(block|pocket|extension|ext|part|phase)\s*[a-z0-9]*\b',
-        ),
-      ];
-
-      for (final pattern in patterns) {
-        if (pattern.hasMatch(normalizedText)) {
-          return true;
-        }
-      }
-    }
-
-    return false;
-  }
-
-  bool _isServiceAvailableInNoida() {
-    final text = _normalizeLocationText('$_locationTitle $_locationLine');
-
-    final blockedLocations = [
-      'greater noida',
-      'greaternoida',
-      'gurgaon',
-      'gurugram',
-      'delhi',
-      'new delhi',
-      'faridabad',
-      'ghaziabad',
-    ];
-
-    for (final blocked in blockedLocations) {
-      if (text.contains(blocked)) {
-        return false;
-      }
-    }
-
-    final isNoida =
-        text.contains('noida') || text.contains('gautam buddha nagar');
-
-    if (!isNoida) {
-      return false;
-    }
-
-    return _containsAllowedNoidaSector(text);
-  }
-
-  void _confirmLocation() {
+  Future<void> _confirmLocation() async {
     final selected = _selectedLatLng;
 
     if (selected == null) {
@@ -415,7 +363,47 @@ class _ConfirmLocationMapScreenState extends State<ConfirmLocationMapScreen> {
       return;
     }
 
-    final isServiceAvailable = _isServiceAvailableInNoida();
+    if (_isResolvingAddress) {
+      _showSnack('Please wait while we confirm the address.');
+      return;
+    }
+
+    final isServiceAvailable =
+    ConsumerServiceArea.isServiceAvailable(
+      selected.latitude,
+      selected.longitude,
+    );
+
+    final distance = ConsumerServiceArea.distanceKm(
+      selected.latitude,
+      selected.longitude,
+    );
+
+    debugPrint('========== LOCATION CONFIRMED ==========');
+    debugPrint('User: ${widget.userId}');
+    debugPrint('Latitude: ${selected.latitude}');
+    debugPrint('Longitude: ${selected.longitude}');
+    debugPrint('Distance: ${distance.toStringAsFixed(2)} km');
+    debugPrint('Service available: $isServiceAvailable');
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+
+      final key = 'consumer_service_location_${widget.userId}';
+
+      await prefs.setStringList(key, [
+        selected.latitude.toString(),
+        selected.longitude.toString(),
+        _locationTitle,
+        _locationLine,
+      ]);
+    } catch (e) {
+      debugPrint('Failed to save selected location: $e');
+      _showSnack('Unable to save the address. Please try again.');
+      return;
+    }
+
+    if (!mounted) return;
 
     Get.offNamed(
       AppRoutes.home,
@@ -426,12 +414,14 @@ class _ConfirmLocationMapScreenState extends State<ConfirmLocationMapScreen> {
         'locationLine': _locationLine,
         'locationMessage': isServiceAvailable
             ? 'Service available in your area'
-            : 'We currently serve selected sectors of Noida only.',
+            : 'This location is outside our service area. '
+            'We will be expanding soon.',
         'latitude': selected.latitude,
         'longitude': selected.longitude,
       },
     );
   }
+
 
   void _showSnack(String message) {
     if (!mounted) return;
@@ -462,7 +452,7 @@ class _ConfirmLocationMapScreenState extends State<ConfirmLocationMapScreen> {
                 target: initialTarget,
                 zoom: 17,
               ),
-              myLocationEnabled: true,
+              myLocationEnabled: _currentLatLng != null,
               myLocationButtonEnabled: false,
               zoomControlsEnabled: false,
               compassEnabled: false,
@@ -715,7 +705,7 @@ class _ConfirmLocationMapScreenState extends State<ConfirmLocationMapScreen> {
             width: double.infinity,
             height: 54,
             child: ElevatedButton(
-              onPressed: _confirmLocation,
+              onPressed: _isResolvingAddress ? null : _confirmLocation,
               style: ElevatedButton.styleFrom(
                 backgroundColor: const Color(0xFFFFB72B),
                 foregroundColor: Colors.black,

@@ -1,3 +1,11 @@
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -25,7 +33,27 @@ class ExpertVisitDetailsScreen extends StatefulWidget {
       _ExpertVisitDetailsScreenState();
 }
 
-class _ExpertVisitDetailsScreenState extends State<ExpertVisitDetailsScreen> {
+class _ExpertVisitDetailsScreenState extends State<ExpertVisitDetailsScreen>
+    with WidgetsBindingObserver {
+  // TEST SWITCH: Android/iOS use Invoice-First V2, web and false use V1.
+  static const bool _v2TestCheckoutEnabled = true;
+  bool get _useInvoiceFirstV2 => !kIsWeb &&
+      _v2TestCheckoutEnabled && (Platform.isIOS || Platform.isAndroid);
+
+  static const String _v2ApiUrl =
+      'https://l7ed7wnvy6.execute-api.ap-south-1.amazonaws.com/default/subscriptionInvoiceFirstV2';
+  String get _v2OrderKey => 'v2_checkout_order_${widget.userId}';
+  String get _v2FingerprintKey => 'v2_checkout_fingerprint_${widget.userId}';
+  String? _v2OrderId;
+  bool _v2Checking = false;
+  bool _v2HasPaid = false;
+  bool _v2ActivatedShown = false;
+  String _v2ActivationStatus = '';
+  String _v2StatusText = '';
+  Timer? _v2PollTimer;
+  int _v2PollCount = 0;
+  static const int _v2MaxPolls = 36;
+
   bool _isSaving = false;
 
   bool _isLoadingRecommendations = false;
@@ -58,8 +86,32 @@ class _ExpertVisitDetailsScreenState extends State<ExpertVisitDetailsScreen> {
   void initState() {
     super.initState();
     _booking = Map<String, dynamic>.from(widget.booking);
-    _initZohoPayments();
+    WidgetsBinding.instance.addObserver(this);
+    if (_useInvoiceFirstV2) {
+      _restoreV2Order();
+    } else {
+      _initZohoPayments();
+    }
     _fetchRecommendations();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _v2PollTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_useInvoiceFirstV2 && state == AppLifecycleState.resumed &&
+        _v2OrderId != null && !_isCheckoutOpening) {
+      if (_v2HasPaid) {
+        _refreshV2ActivationStatus();
+      } else {
+        _checkV2Payment();
+      }
+    }
   }
 
   String _text(dynamic value, {String fallback = ''}) {
@@ -455,6 +507,16 @@ class _ExpertVisitDetailsScreenState extends State<ExpertVisitDetailsScreen> {
     }
   }
 
+  // Recommendations may encode frequency as 2, 2.0 or "2.0".
+  // Parse consistently for selection limits, button state and checkout.
+  int _recommendationFrequency(dynamic value) {
+    final number = value is num
+        ? value.toDouble()
+        : double.tryParse(value?.toString().trim() ?? '');
+    if (number == null || !number.isFinite || number < 1) return 1;
+    return number.round();
+  }
+
   bool _isSameDayAlreadySelected(int recommendationIndex, int slotIndex) {
     final recommendation = _recommendations[recommendationIndex];
     final slots = recommendation['slots'] as List? ?? [];
@@ -482,7 +544,7 @@ class _ExpertVisitDetailsScreenState extends State<ExpertVisitDetailsScreen> {
   bool _isSlotDisabled(int recommendationIndex, int slotIndex) {
     final recommendation = _recommendations[recommendationIndex];
     final frequency =
-        int.tryParse(recommendation['frequency']?.toString() ?? '1') ?? 1;
+    _recommendationFrequency(recommendation['frequency']);
 
     final selectedSlots = _selectedSlotIndices[recommendationIndex] ?? {};
 
@@ -506,7 +568,7 @@ class _ExpertVisitDetailsScreenState extends State<ExpertVisitDetailsScreen> {
     setState(() {
       final recommendation = _recommendations[recommendationIndex];
       final frequency =
-          int.tryParse(recommendation['frequency']?.toString() ?? '1') ?? 1;
+      _recommendationFrequency(recommendation['frequency']);
       final selectedSlots = _selectedSlotIndices[recommendationIndex]!;
       final slots = recommendation['slots'] as List? ?? [];
 
@@ -584,7 +646,7 @@ class _ExpertVisitDetailsScreenState extends State<ExpertVisitDetailsScreen> {
     _parseSlotDate(selectedSlots.first['date']?.toString() ?? '');
 
     final frequency =
-        int.tryParse(recommendation['frequency']?.toString() ?? '1') ?? 1;
+    _recommendationFrequency(recommendation['frequency']);
 
     final serviceFrequency = frequency.toString();
 
@@ -694,7 +756,322 @@ class _ExpertVisitDetailsScreenState extends State<ExpertVisitDetailsScreen> {
     }
   }
 
+  // === Invoice-First V2: all customer/plan/slot UI above is unchanged. ===
+  Future<Map<String, dynamic>> _callV2(Map<String, dynamic> payload) async {
+    final response = await http.post(
+      Uri.parse(_v2ApiUrl),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode(payload),
+    ).timeout(const Duration(seconds: 35));
+    final outer = jsonDecode(response.body);
+    if (outer is! Map) throw StateError('Unexpected invoice API response');
+    dynamic inner = outer;
+    if (outer['body'] is String) inner = jsonDecode(outer['body'] as String);
+    if (inner is! Map) throw StateError('Unexpected invoice API body');
+    final result = Map<String, dynamic>.from(inner);
+    if (response.statusCode >= 400 ||
+        (outer['statusCode'] is num && outer['statusCode'] >= 400) ||
+        result['success'] == false) {
+      throw StateError((result['error'] ?? result['message'] ??
+          'Invoice API request failed').toString());
+    }
+    return result;
+  }
+
+  Map<String, dynamic> _v2Order(Map<String, dynamic> result) {
+    final order = result['order'];
+    return order is Map ? Map<String, dynamic>.from(order) : <String, dynamic>{};
+  }
+
+  String? _v2PaymentUrl(Map<String, dynamic> result) {
+    final order = _v2Order(result);
+    final invoice = result['invoice'];
+    final values = <dynamic>[
+      order['invoiceUrl'], order['invoice_url'], result['invoiceUrl'],
+      result['paymentUrl'], result['payment_url'],
+      if (invoice is Map) invoice['invoice_url'],
+      if (invoice is Map) invoice['payment_url'],
+    ];
+    for (final value in values) {
+      final uri = Uri.tryParse((value ?? '').toString().trim());
+      if (uri != null && uri.scheme == 'https' && uri.host.isNotEmpty) {
+        return uri.toString();
+      }
+    }
+    return null;
+  }
+
+  Future<void> _restoreV2Order() async {
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getString(_v2OrderKey);
+    if (saved == null || saved.isEmpty) return;
+    _v2OrderId = saved;
+    try {
+      final result = await _callV2({'action': 'ORDER_STATUS', 'orderID': saved});
+      await _applyV2OrderStatus(result, announce: false);
+    } catch (e) {
+      debugPrint('V2 restore pending: $e');
+      // Preserve saved order across transient failures to avoid double billing.
+    }
+  }
+
+  Future<void> _clearV2Order() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_v2OrderKey);
+    await prefs.remove(_v2FingerprintKey);
+    _v2OrderId = null;
+    _v2PollTimer?.cancel();
+  }
+
+  Future<void> _applyV2OrderStatus(Map<String, dynamic> result,
+      {bool announce = true}) async {
+    final order = _v2Order(result);
+    final orderStatus = (order['status'] ?? '').toString();
+    final activation = (order['activationStatus'] ??
+        result['activationStatus'] ?? '').toString();
+    final verified = activation == 'CRM_VERIFIED' ||
+        order['bookingConfirmed'] == true || result['bookingConfirmed'] == true;
+    final paid = verified || orderStatus == 'PAID_VERIFIED' ||
+        result['paidVerified'] == true;
+    if (!mounted) return;
+    setState(() {
+      _v2HasPaid = paid;
+      _v2ActivationStatus = activation;
+      _v2StatusText = verified
+          ? 'Your subscription has been activated.'
+          : paid
+          ? activation == 'DISPATCH_UNCERTAIN'
+          ? 'Payment received. Activation needs support review. Do not pay again.'
+          : 'Payment received. Confirming your subscription. Do not pay again.'
+          : 'Your invoice is ready. Complete payment in the browser.';
+    });
+    if (verified) {
+      _v2PollTimer?.cancel();
+      if (announce) await _showV2Activated();
+    } else if (paid && activation != 'DISPATCH_UNCERTAIN') {
+      _startV2Polling();
+    } else if (activation == 'DISPATCH_UNCERTAIN') {
+      _v2PollTimer?.cancel();
+    }
+  }
+
+  void _startV2Polling() {
+    if (!mounted || _v2OrderId == null || !_v2HasPaid ||
+        _v2PollTimer?.isActive == true) return;
+    _v2PollCount = 0;
+    _v2PollTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+      if (!mounted || _v2PollCount >= _v2MaxPolls) {
+        _v2PollTimer?.cancel();
+        return;
+      }
+      _v2PollCount++;
+      _refreshV2ActivationStatus();
+    });
+  }
+
+  Future<void> _refreshV2ActivationStatus() async {
+    if (_v2Checking || _v2OrderId == null) return;
+    _v2Checking = true;
+    try {
+      final result = await _callV2({
+        'action': 'ORDER_STATUS', 'orderID': _v2OrderId,
+      });
+      await _applyV2OrderStatus(result);
+    } catch (e) {
+      debugPrint('V2 activation refresh failed: $e');
+    } finally {
+      _v2Checking = false;
+    }
+  }
+
+  Future<void> _showV2Activated() async {
+    if (!mounted || _v2ActivatedShown) return;
+    _v2ActivatedShown = true;
+    _v2PollTimer?.cancel();
+    setState(() {
+      _isCheckoutOpening = false;
+      _isPostPaymentProcessing = false;
+      _processingMessage = '';
+      _booking['status'] = 'Subscription booked';
+      _isPaying.updateAll((key, value) => false);
+    });
+    await _clearV2Order();
+    if (widget.onRefreshRequested != null) {
+      try { await widget.onRefreshRequested!(); }
+      catch (e) { debugPrint('V2 UI refresh failed: $e'); }
+    }
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Plan Activated'),
+        content: const Text('Your subscription is active and your visits are scheduled.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('View My Visits'),
+          ),
+        ],
+      ),
+    );
+    if (mounted) Navigator.pop(context, true);
+  }
+
+  Future<void> _checkV2Payment() async {
+    if (_v2Checking || _v2OrderId == null) return;
+    _v2Checking = true;
+    try {
+      final result = await _callV2({
+        'action': 'CHECK_PAYMENT', 'orderID': _v2OrderId,
+      });
+      if (!mounted) return;
+      await _applyV2OrderStatus(result);
+      // CHECK_PAYMENT may return payment status without activation fields.
+      if (_v2HasPaid && _v2ActivationStatus != 'CRM_VERIFIED') {
+        _v2Checking = false;
+        await _refreshV2ActivationStatus();
+      }
+    } catch (e) {
+      debugPrint('V2 payment check pending: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Payment not confirmed yet. If deducted, do not pay again.'),
+        ));
+      }
+    } finally {
+      _v2Checking = false;
+    }
+  }
+
+  Future<void> _handleV2Payment(int recommendationIndex) async {
+    if (_isCheckoutOpening || _isPostPaymentProcessing ||
+        _isPaying[recommendationIndex] == true) return;
+    if (_v2HasPaid) {
+      await _refreshV2ActivationStatus();
+      return;
+    }
+    debugPrint('PAYMENT FLOW: EXPERT VISIT DETAILS / Invoice-First V2');
+
+    // An outstanding V2 invoice must be resumed, never duplicated.
+    if (_v2OrderId != null) {
+      try {
+        final statusResult = await _callV2({
+          'action': 'ORDER_STATUS', 'orderID': _v2OrderId,
+        });
+        final existing = _v2Order(statusResult);
+        if (existing['status'] == 'PAID_VERIFIED' ||
+            existing['activationStatus'] == 'CRM_VERIFIED') {
+          await _applyV2OrderStatus(statusResult);
+          return;
+        }
+        if (existing.isNotEmpty) {
+          final link = _v2PaymentUrl(statusResult);
+          if (link == null) throw StateError('Existing invoice has no payment URL. Contact support.');
+          await launchUrl(Uri.parse(link), mode: LaunchMode.externalApplication);
+          return;
+        }
+      } catch (e) {
+        if (!e.toString().contains('Order not found')) {
+          if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+          return;
+        }
+        // Keep same saved orderID for a failed-before-creation attempt.
+      }
+    }
+
+    final selected = _selectedSlotIndices[recommendationIndex] ?? <int>{};
+    final recommendation = Map<String, dynamic>.from(
+        _recommendations[recommendationIndex] as Map);
+    final frequency = _recommendationFrequency(recommendation['frequency']);
+    if (selected.length != frequency) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Please select $frequency slot(s)')));
+      return;
+    }
+    setState(() {
+      _isPaying[recommendationIndex] = true;
+      _isCheckoutOpening = true;
+    });
+    try {
+      final slotList = recommendation['slots'] as List? ?? [];
+      final chosen = selected.toList()..sort();
+      final selectedSlots = chosen.map((i) =>
+      Map<String, dynamic>.from(slotList[i] as Map)).toList();
+      _currentPaymentIndex = recommendationIndex;
+      _currentSelectedSlots = selectedSlots;
+      _currentRecommendation = recommendation;
+      _currentPaymentSessionId = null;
+      final payload = _buildZohoDealPayload();
+      final amount = double.tryParse(payload['monthlyAmount'].toString()) ?? 0;
+      final mobile = _normalizeIndianPhone(payload['mobile']?.toString());
+      if (amount <= 0 || mobile.length != 10) {
+        throw StateError('Invalid amount or mobile number');
+      }
+      final prefs = await SharedPreferences.getInstance();
+      final fingerprint = base64Url.encode(utf8.encode(jsonEncode({
+        'userID': widget.userId,
+        'sourceVisitID': _visitId,
+        'planName': payload['planName'],
+        'amount': payload['monthlyAmount'],
+        'slots': selectedSlots,
+      })));
+      var orderID = prefs.getString(_v2OrderKey);
+      final previousFingerprint = prefs.getString(_v2FingerprintKey);
+      if (orderID != null && previousFingerprint != null &&
+          previousFingerprint != fingerprint) {
+        throw StateError('A different V2 invoice is already in progress. '
+            'Complete or resolve it before changing your selected slots.');
+      }
+      if (orderID == null) {
+        orderID = 'V2_${DateTime.now().microsecondsSinceEpoch}_$mobile';
+        await prefs.setString(_v2FingerprintKey, fingerprint);
+        await prefs.setString(_v2OrderKey, orderID);
+      }
+      _v2OrderId = orderID;
+      debugPrint('V2 CREATE_INVOICE orderID=$orderID');
+      final result = await _callV2({
+        'action': 'CREATE_INVOICE',
+        'orderID': orderID,
+        'userID': widget.userId,
+        'mobile': mobile,
+        'customerName': '${payload['firstName']} ${payload['lastName']}'.trim(),
+        'planName': payload['planName'],
+        'amount': payload['monthlyAmount'],
+        'bookingPayload': payload,
+      });
+      final link = _v2PaymentUrl(result);
+      if (link == null) throw StateError(
+          'Invoice may exist, but no payment URL returned. Do not pay again; contact support.');
+      debugPrint('V2 invoice created. Opening Zoho Books payment link.');
+      if (!await launchUrl(Uri.parse(link), mode: LaunchMode.externalApplication)) {
+        throw StateError('Could not open invoice payment URL; your invoice is saved.');
+      }
+      if (!mounted) return;
+      setState(() {
+        _isPaying[recommendationIndex] = false;
+        _isCheckoutOpening = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Complete payment in the browser, then return to the app.'),
+      ));
+    } catch (e, stack) {
+      debugPrint('V2 checkout error: $e\n$stack');
+      if (!mounted) return;
+      setState(() {
+        _isPaying[recommendationIndex] = false;
+        _isCheckoutOpening = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+    }
+  }
+
   Future<void> _handlePayment(int recommendationIndex) async {
+    debugPrint('EXPERT PAYMENT ROUTER: V2=$_useInvoiceFirstV2');
+    if (_useInvoiceFirstV2) {
+      await _handleV2Payment(recommendationIndex);
+      return;
+    }
     if (_isCheckoutOpening ||
         _isPostPaymentProcessing ||
         _isPaying[recommendationIndex] == true) {
@@ -705,7 +1082,7 @@ class _ExpertVisitDetailsScreenState extends State<ExpertVisitDetailsScreen> {
 
     final selectedSlots = _selectedSlotIndices[recommendationIndex]!;
     final frequency =
-        int.tryParse(recommendation['frequency']?.toString() ?? '1') ?? 1;
+    _recommendationFrequency(recommendation['frequency']);
 
     if (selectedSlots.length != frequency) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -2285,7 +2662,7 @@ class _ExpertVisitDetailsScreenState extends State<ExpertVisitDetailsScreen> {
     );
 
     final frequency =
-        int.tryParse(recommendation['frequency']?.toString() ?? '1') ?? 1;
+    _recommendationFrequency(recommendation['frequency']);
 
     final slots = recommendation['slots'] as List? ?? [];
     final selectedCount = _getSelectedSlotsCount(index);
@@ -2541,6 +2918,32 @@ class _ExpertVisitDetailsScreenState extends State<ExpertVisitDetailsScreen> {
                       ],
                     ),
                   ),
+                  if (_useInvoiceFirstV2 && _v2OrderId != null) ...[
+                    const SizedBox(height: 14),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFFF8E8),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(_v2HasPaid ? 'Payment received' : 'Invoice created',
+                              style: const TextStyle(fontWeight: FontWeight.bold)),
+                          const SizedBox(height: 4),
+                          Text(_v2StatusText.isEmpty
+                              ? 'An Invoice-First V2 checkout is pending.'
+                              : _v2StatusText),
+                          if (_v2HasPaid) TextButton(
+                            onPressed: _refreshV2ActivationStatus,
+                            child: const Text('Check activation status'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 18),
                   SizedBox(
                     width: double.infinity,
@@ -2551,7 +2954,9 @@ class _ExpertVisitDetailsScreenState extends State<ExpertVisitDetailsScreen> {
                           : () => _handlePayment(index),
                       style: ElevatedButton.styleFrom(
                         backgroundColor:
-                        isPaymentPending && selectedCount == frequency
+                        isPaymentPending &&
+                            (selectedCount == frequency ||
+                                (_useInvoiceFirstV2 && _v2OrderId != null))
                             ? _darkGreen
                             : Colors.grey,
                         foregroundColor: Colors.white,
@@ -2592,7 +2997,11 @@ class _ExpertVisitDetailsScreenState extends State<ExpertVisitDetailsScreen> {
                         ),
                       )
                           : Text(
-                        selectedCount == frequency
+                        _useInvoiceFirstV2 && _v2HasPaid
+                            ? 'Check Activation Status'
+                            : _useInvoiceFirstV2 && _v2OrderId != null
+                            ? 'Resume Invoice Payment'
+                            : selectedCount == frequency
                             ? 'Pay & Activate - ₹$amount'
                             : 'Select ${frequency - selectedCount} more slot(s)',
                         style: AppTextStyles.body.copyWith(

@@ -1,4 +1,12 @@
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'package:url_launcher/url_launcher.dart';
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:zoho_payments_flutter_sdk/zoho_payments_flutter_sdk.dart';
@@ -25,7 +33,33 @@ class BookingSummaryView extends StatefulWidget {
   State<BookingSummaryView> createState() => _BookingSummaryViewState();
 }
 
-class _BookingSummaryViewState extends State<BookingSummaryView> {
+class _BookingSummaryViewState extends State<BookingSummaryView> with WidgetsBindingObserver {
+  // TEMPORARY TEST SWITCH (Android + iOS). Change to false for existing V1.
+  // No --dart-define required for the checkout choice.
+  static const bool _v2TestCheckoutEnabled = true;
+
+  bool get _useInvoiceFirstV2 =>
+      !kIsWeb && _v2TestCheckoutEnabled && (Platform.isIOS || Platform.isAndroid);
+
+  // Paste the actual HTTPS API Gateway URL for subscriptionInvoiceFirstV2.
+  // Required only when the V2 test switch is true.
+  static const String _v2ApiUrl = 'https://l7ed7wnvy6.execute-api.ap-south-1.amazonaws.com/default/subscriptionInvoiceFirstV2';
+
+  String? _v2OrderId;
+  bool _v2Checking = false;
+  bool _v2HasPaid = false;
+  String _v2ActivationStatus = '';
+  String _v2StatusText = '';
+  bool _v2ActivationDialogShown = false;
+  Timer? _v2StatusTimer;
+  int _v2StatusPolls = 0;
+
+  String get _v2FingerprintKey => 'v2_checkout_fingerprint_${widget.userId}';
+  String get _v2OrderKey => 'v2_checkout_order_${widget.userId}';
+
+  static const Duration _v2PollInterval = Duration(seconds: 20);
+  static const int _v2MaxStatusPolls = 36; // 12 minutes: 5-minute scheduler + buffer.
+
   final ZohoPaymentsFlutterSdk _zohoSdk = ZohoPaymentsFlutterSdk();
 
   bool _isLoading = true;
@@ -44,7 +78,28 @@ class _BookingSummaryViewState extends State<BookingSummaryView> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadPage();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _v2StatusTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_useInvoiceFirstV2 &&
+        state == AppLifecycleState.resumed &&
+        _v2OrderId != null && !_isCheckoutOpening) {
+      if (_v2HasPaid) {
+        _refreshV2ActivationStatus();
+      } else {
+        _checkV2Payment();
+      }
+    }
   }
 
   Future<void> _loadPage() async {
@@ -54,8 +109,11 @@ class _BookingSummaryViewState extends State<BookingSummaryView> {
     });
 
     try {
-      await _initZohoPayments();
+      if (!_useInvoiceFirstV2) {
+        await _initZohoPayments();
+      }
       await _fetchRecommendation();
+      if (_useInvoiceFirstV2) await _restoreV2Order();
 
       if (!mounted) return;
 
@@ -626,7 +684,340 @@ class _BookingSummaryViewState extends State<BookingSummaryView> {
     );
   }
 
+  // V2 API Gateway Lambda proxy responses may wrap a JSON string in `body`.
+  Future<Map<String, dynamic>> _callV2(Map<String, dynamic> request) async {
+    if (_v2ApiUrl.trim().isEmpty ||
+        _v2ApiUrl.contains('YOUR-V2-API-ENDPOINT')) {
+      throw StateError('V2 invoice API Gateway URL is not configured.');
+    }
+    final response = await http.post(
+      Uri.parse(_v2ApiUrl),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode(request),
+    ).timeout(const Duration(seconds: 35));
+    final outer = jsonDecode(response.body);
+    if (outer is! Map) throw StateError('Unexpected V2 response format');
+    dynamic decoded = outer;
+    if (outer['body'] is String) decoded = jsonDecode(outer['body'] as String);
+    if (decoded is! Map) throw StateError('Unexpected V2 response body');
+    final result = Map<String, dynamic>.from(decoded);
+    final innerStatus = outer['statusCode'];
+    if (response.statusCode >= 400 ||
+        (innerStatus is num && innerStatus >= 400) ||
+        result['success'] == false) {
+      throw StateError((result['message'] ?? result['error'] ??
+          'V2 request failed').toString());
+    }
+    return result;
+  }
+
+  Map<String, dynamic> _v2Order(Map<String, dynamic> result) {
+    final raw = result['order'];
+    return raw is Map ? Map<String, dynamic>.from(raw) : <String, dynamic>{};
+  }
+
+  String? _v2PaymentLink(Map<String, dynamic> response) {
+    // CREATE_INVOICE returns the payment URL under order.invoiceUrl.
+    final order = _v2Order(response);
+    final invoice = response['invoice'];
+    final candidates = [
+      order['invoiceUrl'], order['invoice_url'],
+      response['invoiceUrl'], response['invoice_url'],
+      response['paymentUrl'], response['payment_url'],
+      response['invoiceLink'], response['invoice_link'],
+      if (invoice is Map) invoice['invoice_url'],
+      if (invoice is Map) invoice['payment_url'],
+    ];
+    for (final candidate in candidates) {
+      final uri = Uri.tryParse(candidate?.toString().trim() ?? '');
+      if (uri != null && uri.scheme == 'https' && uri.host.isNotEmpty) {
+        return uri.toString();
+      }
+    }
+    return null;
+  }
+
+  Future<void> _restoreV2Order() async {
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getString(_v2OrderKey);
+    if (saved == null || saved.isEmpty) return;
+    _v2OrderId = saved;
+    try {
+      final result = await _callV2({'action':'ORDER_STATUS','orderID':saved});
+      await _applyV2OrderStatus(result, showSuccess: false);
+    } catch (e) {
+      // Keep the local order ID; a transient API failure must never trigger
+      // a second invoice for the same checkout.
+      debugPrint('V2 restore status pending: $e');
+    }
+  }
+
+  Future<void> _clearV2OrderLocally() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_v2OrderKey);
+    await prefs.remove(_v2FingerprintKey);
+    _v2OrderId = null;
+    _v2StatusTimer?.cancel();
+  }
+
+  Future<void> _showV2Activated() async {
+    if (!mounted || _v2ActivationDialogShown) return;
+    _v2ActivationDialogShown = true;
+    _v2StatusTimer?.cancel();
+    setState(() {
+      _isPaying = false;
+      _isPostPaymentProcessing = false;
+      _processingMessage = '';
+    });
+    await _clearV2OrderLocally();
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        title: const Text('Plan Activated'),
+        content: const Text('Your subscription plan has been activated successfully.'),
+        actions: [
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.primaryColor,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.pop(context),
+            child: const Text('View My Visits'),
+          ),
+        ],
+      ),
+    );
+    if (mounted) _goToZohoBookings();
+  }
+
+  Future<void> _applyV2OrderStatus(Map<String, dynamic> result,
+      {bool showSuccess = true}) async {
+    final order = _v2Order(result);
+    final state = (order['status'] ?? '').toString();
+    final activation = (order['activationStatus'] ??
+        result['activationStatus'] ?? '').toString();
+    final confirmed = order['bookingConfirmed'] == true ||
+        result['bookingConfirmed'] == true || activation == 'CRM_VERIFIED';
+    final paid = confirmed || state == 'PAID_VERIFIED' ||
+        result['paidVerified'] == true;
+    if (!mounted) return;
+    setState(() {
+      _v2HasPaid = paid;
+      _v2ActivationStatus = activation;
+      _v2StatusText = confirmed
+          ? 'Your subscription is active.'
+          : paid
+          ? activation == 'DISPATCH_UNCERTAIN'
+          ? 'Payment received. Your subscription needs support review; do not pay again.'
+          : 'Payment received. We are confirming your subscription. Do not pay again.'
+          : 'Complete payment to start your plan.';
+    });
+    if (confirmed) {
+      _v2StatusTimer?.cancel();
+      if (showSuccess) await _showV2Activated();
+    } else if (paid && activation != 'DISPATCH_UNCERTAIN') {
+      _startV2StatusPolling();
+    } else if (activation == 'DISPATCH_UNCERTAIN') {
+      _v2StatusTimer?.cancel();
+    }
+  }
+
+  void _startV2StatusPolling() {
+    if (!mounted || _v2OrderId == null || !_v2HasPaid) return;
+    if (_v2StatusTimer?.isActive == true) return;
+    _v2StatusPolls = 0;
+    _v2StatusTimer = Timer.periodic(_v2PollInterval, (_) {
+      if (!mounted || _v2StatusPolls >= _v2MaxStatusPolls) {
+        _v2StatusTimer?.cancel();
+        return;
+      }
+      _v2StatusPolls++;
+      _refreshV2ActivationStatus();
+    });
+  }
+
+  Future<void> _refreshV2ActivationStatus() async {
+    if (_v2Checking || _v2OrderId == null) return;
+    _v2Checking = true;
+    try {
+      // Read-only, unlike CHECK_PAYMENT which can enqueue a finalizer.
+      final result = await _callV2({
+        'action': 'ORDER_STATUS', 'orderID': _v2OrderId,
+      });
+      await _applyV2OrderStatus(result);
+    } catch (e) {
+      debugPrint('V2 activation status check failed: $e');
+    } finally {
+      _v2Checking = false;
+    }
+  }
+
+  Future<void> _handleV2Payment() async {
+    if (_isPaying || _isCheckoutOpening || _isPostPaymentProcessing) return;
+    if (_v2HasPaid) {
+      await _refreshV2ActivationStatus();
+      return;
+    }
+    // Reuse an existing checkout even when the user returns with no slots
+    // selected. Never create a second invoice to resume payment.
+    if (_v2OrderId != null) {
+      try {
+        final result = await _callV2({
+          'action': 'ORDER_STATUS', 'orderID': _v2OrderId,
+        });
+        final order = _v2Order(result);
+        if (order['status'] == 'PAID_VERIFIED' ||
+            order['activationStatus'] == 'CRM_VERIFIED') {
+          await _applyV2OrderStatus(result);
+          return;
+        }
+        final savedLink = _v2PaymentLink(result);
+        if (savedLink != null) {
+          await launchUrl(Uri.parse(savedLink),
+              mode: LaunchMode.externalApplication);
+          return;
+        }
+        // No saved invoice URL. Keep the order and avoid duplicate billing.
+        if (order.isNotEmpty) {
+          throw StateError('Existing order has no payment link. '
+              'Please contact support; do not create another invoice.');
+        }
+      } catch (e) {
+        if (!e.toString().contains('Order not found')) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('$e')),
+            );
+          }
+          return;
+        }
+        // The order ID was saved locally before its first network call.
+        // Retry CREATE_INVOICE below with that same stable order ID.
+      }
+    }
+    if (_recommendation == null) return;
+    if (_selectedSlotIndices.length != _frequency) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Please select $_frequency slot(s)')),
+      );
+      return;
+    }
+    setState(() { _isPaying = true; _isCheckoutOpening = true; });
+    try {
+      final payload = _buildZohoDealPayload();
+      final amount = double.tryParse(payload['monthlyAmount'].toString()) ?? 0;
+      final mobile = _normalizeIndianPhone(payload['mobile']?.toString());
+      if (amount <= 0 || mobile.length != 10) {
+        throw StateError('Invalid amount or mobile number');
+      }
+      final prefs = await SharedPreferences.getInstance();
+      final identifier = _safePaymentVisitId(_recommendation!, amount);
+      final selectionSignature = jsonEncode(_selectedSlotDetails());
+      final fingerprint = base64Url.encode(utf8.encode('$identifier|$selectionSignature'));
+      var orderID = prefs.getString(_v2OrderKey);
+      final storedFingerprint = prefs.getString(_v2FingerprintKey);
+      if (orderID != null && storedFingerprint != fingerprint) {
+        throw StateError('You already have a V2 checkout in progress. '
+            'Complete or resolve the existing invoice before changing visit slots.');
+      }
+      if (orderID == null) {
+        orderID = 'V2_${DateTime.now().microsecondsSinceEpoch}_$mobile';
+        await prefs.setString(_v2FingerprintKey, fingerprint);
+        await prefs.setString(_v2OrderKey, orderID);
+      }
+      _v2OrderId = orderID;
+
+      // An existing paid invoice must never reopen a payment link.
+      final existing = await _callV2({'action': 'ORDER_STATUS', 'orderID': orderID})
+          .catchError((Object error) {
+        if (error.toString().contains('Order not found')) {
+          return <String, dynamic>{'success': true, 'order': <String, dynamic>{}};
+        }
+        throw error;
+      });
+      final oldOrder = _v2Order(existing);
+      if (oldOrder['status'] == 'PAID_VERIFIED' ||
+          oldOrder['activationStatus'] == 'CRM_VERIFIED') {
+        if (mounted) setState(() { _isPaying = false; _isCheckoutOpening = false; });
+        await _applyV2OrderStatus(existing);
+        return;
+      }
+
+      final result = await _callV2({
+        'action': 'CREATE_INVOICE',
+        'orderID': orderID,
+        'userID': widget.userId,
+        'mobile': mobile,
+        'customerName': '${payload['firstName']} ${payload['lastName']}'.trim(),
+        'planName': payload['planName'],
+        'amount': payload['monthlyAmount'],
+        'bookingPayload': payload,
+      });
+      final link = _v2PaymentLink(result);
+      if (link == null) {
+        throw StateError('Invoice may already exist, but no HTTPS payment link '
+            'was returned. Do not create another invoice; contact support.');
+      }
+      if (!await launchUrl(Uri.parse(link), mode: LaunchMode.externalApplication)) {
+        throw StateError('Unable to open your saved invoice payment link. '
+            'Do not create another invoice.');
+      }
+      if (!mounted) return;
+      setState(() { _isPaying = false; _isCheckoutOpening = false; });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Complete payment in the browser and return to the app.')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() { _isPaying = false; _isCheckoutOpening = false; });
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+    }
+  }
+
+  Future<void> _checkV2Payment() async {
+    if (_v2Checking || _v2OrderId == null) return;
+    _v2Checking = true;
+    try {
+      final result = await _callV2({
+        'action': 'CHECK_PAYMENT', 'orderID': _v2OrderId,
+      });
+      if (!mounted) return;
+      if (result['paidVerified'] == true) {
+        await _applyV2OrderStatus(result);
+      } else {
+        final order = _v2Order(result);
+        if (order['status'] == 'PENDING_PAYMENT') {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Payment is not confirmed yet. If you paid, do not pay again.')),
+          );
+        }
+      }
+    } catch (e) {
+      debugPrint('V2 payment verification failed: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Unable to confirm payment yet. Do not pay again if deducted.')),
+        );
+      }
+    } finally {
+      _v2Checking = false;
+    }
+  }
+
   Future<void> _handlePayment() async {
+    debugPrint('========== PAYMENT FLOW DEBUG ==========');
+    debugPrint('Screen: BookingSummaryView');
+    debugPrint('V2 test enabled: $_v2TestCheckoutEnabled');
+    debugPrint('Platform is Android: ${!kIsWeb && Platform.isAndroid}');
+    debugPrint('Using V2: $_useInvoiceFirstV2');
+    debugPrint('========================================');
+    if (_useInvoiceFirstV2) {
+      await _handleV2Payment();
+      return;
+    }
+
     if (_isCheckoutOpening || _isPostPaymentProcessing || _isPaying) return;
     if (_recommendation == null) return;
 
@@ -1197,6 +1588,19 @@ class _BookingSummaryViewState extends State<BookingSummaryView> {
           _buildVisitedBookingCard(),
           const SizedBox(height: 16),
           _buildPlanHeaderCard(recommendation, paymentStatus),
+          if (_useInvoiceFirstV2 && _v2StatusText.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(_v2StatusText,
+                  style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+            ),
+          ],
           const SizedBox(height: 16),
           _buildAddressCard(),
           const SizedBox(height: 16),
@@ -1208,9 +1612,13 @@ class _BookingSummaryViewState extends State<BookingSummaryView> {
             width: double.infinity,
             height: 58,
             child: ElevatedButton(
-              onPressed: _isPaying || paymentStatus != 'pending'
+              onPressed: _isPaying || (_useInvoiceFirstV2
+                  ? (paymentStatus != 'pending' && !_v2HasPaid && _v2OrderId == null)
+                  : paymentStatus != 'pending')
                   ? null
-                  : () => _handlePayment(),
+                  : () => _useInvoiceFirstV2 && _v2HasPaid
+                  ? _refreshV2ActivationStatus()
+                  : _handlePayment(),
               style: ElevatedButton.styleFrom(
                 backgroundColor: paymentStatus != 'pending'
                     ? Colors.grey
@@ -1222,7 +1630,14 @@ class _BookingSummaryViewState extends State<BookingSummaryView> {
                   borderRadius: BorderRadius.circular(30),
                 ),
               ),
-              child: _isPaying
+              child: _useInvoiceFirstV2 && _v2HasPaid
+                  ? Text(
+                _v2ActivationStatus == 'CRM_VERIFIED'
+                    ? 'View My Visits'
+                    : 'Check Activation Status',
+                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+              )
+                  : _isPaying
                   ? const SizedBox(
                 width: 22,
                 height: 22,
@@ -1230,6 +1645,11 @@ class _BookingSummaryViewState extends State<BookingSummaryView> {
                   color: Colors.white,
                   strokeWidth: 2.4,
                 ),
+              )
+                  : _useInvoiceFirstV2 && _v2OrderId != null
+                  ? const Text(
+                'Resume Invoice Payment',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
               )
                   : paymentStatus != 'pending'
                   ? Text(
@@ -1375,7 +1795,7 @@ class _BookingSummaryViewState extends State<BookingSummaryView> {
             ],
           ),
           const SizedBox(height: 10),
-          _statusBanner(paymentStatus),
+          _statusBanner(_useInvoiceFirstV2 ? (_v2HasPaid ? 'completed' : 'pending') : paymentStatus),
         ],
       ),
     );
@@ -1668,3 +2088,4 @@ class _BookingSummaryViewState extends State<BookingSummaryView> {
     );
   }
 }
+

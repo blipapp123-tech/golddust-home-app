@@ -20,16 +20,8 @@ class AppRoutes {
   static const String paymentHistory = '/payment-history';
 
   static final pages = <GetPage>[
-    GetPage(
-      name: splash,
-      page: () => const SplashView(),
-    ),
-
-    GetPage(
-      name: login,
-      page: () => const LoginScreen(),
-    ),
-
+    GetPage(name: splash, page: () => const SplashView()),
+    GetPage(name: login, page: () => const LoginScreen()),
     GetPage(
       name: home,
       page: () {
@@ -37,24 +29,22 @@ class AppRoutes {
 
         if (args is Map<String, dynamic>) {
           return HomeView(
-            userId:
-            (args['userId'] ?? args['userID'] ?? '')
-                .toString(),
-            isServiceAvailable:
-            args['isServiceAvailable'] == true,
+            userId: (args['userId'] ?? args['userID'] ?? '').toString(),
+            isServiceAvailable: args['isServiceAvailable'] == true,
             locationTitle:
-            (args['locationTitle'] ?? 'Your location')
-                .toString(),
+            (args['locationTitle'] ?? 'Your location').toString(),
             locationLine:
-            (args['locationLine'] ?? 'Detected location')
-                .toString(),
+            (args['locationLine'] ?? 'Detected location').toString(),
             locationMessage:
-            (args['locationMessage'] ?? '')
-                .toString(),
-            latitude:
-            _toDoubleOrNull(args['latitude']),
-            longitude:
-            _toDoubleOrNull(args['longitude']),
+            (args['locationMessage'] ?? '').toString(),
+            latitude: _toDoubleOrNull(args['latitude']),
+            longitude: _toDoubleOrNull(args['longitude']),
+            openRescheduleVisit:
+            args['openRescheduleVisit'] == true,
+            openSubscriptionDetails:
+            args['openSubscriptionDetails'] == true,
+            openBookExpert:
+            args['openBookExpert'] == true,
           );
         }
 
@@ -63,10 +53,8 @@ class AppRoutes {
             userId: args,
             isServiceAvailable: true,
             locationTitle: 'Noida',
-            locationLine:
-            'Service available in your area',
-            locationMessage:
-            'Service available in your area',
+            locationLine: 'Service available in your area',
+            locationMessage: 'Service available in your area',
           );
         }
 
@@ -74,130 +62,90 @@ class AppRoutes {
           userId: '',
           isServiceAvailable: true,
           locationTitle: 'Noida',
-          locationLine:
-          'Service available in your area',
-          locationMessage:
-          'Service available in your area',
+          locationLine: 'Service available in your area',
+          locationMessage: 'Service available in your area',
         );
       },
     ),
-
     GetPage(
       name: bookings,
       page: () {
         final args = Get.arguments;
-
         String userId = '';
 
         if (args is String) {
           userId = args;
         } else if (args is Map<String, dynamic>) {
           userId =
-              (args['userId'] ??
-                  args['userID'] ??
-                  '')
-                  .toString();
+              (args['userId'] ?? args['userID'] ?? '').toString();
         } else if (args != null) {
           userId = args.toString();
         }
 
-        return BookingsView(
-          userId: userId,
-        );
+        return BookingsView(userId: userId);
       },
     ),
-
     GetPage(
       name: paymentHistory,
       page: () {
         final args = Get.arguments;
-
         String userId = '';
 
         if (args is String) {
           userId = args;
         } else if (args is Map<String, dynamic>) {
           userId =
-              (args['userId'] ??
-                  args['userID'] ??
-                  '')
-                  .toString();
+              (args['userId'] ?? args['userID'] ?? '').toString();
         } else if (args != null) {
           userId = args.toString();
         }
 
-        return PaymentHistoryScreen(
-          userId: userId,
-        );
+        return PaymentHistoryScreen(userId: userId);
       },
     ),
-
     GetPage(
       name: scheduleBooking,
       page: () {
         final args = Get.arguments;
-
         String userId = '';
 
         if (args is String) {
           userId = args;
         } else if (args is Map<String, dynamic>) {
           userId =
-              (args['userId'] ??
-                  args['userID'] ??
-                  '')
-                  .toString();
+              (args['userId'] ?? args['userID'] ?? '').toString();
         } else if (args != null) {
           userId = args.toString();
         }
 
-        return ScheduleBookingView(
-          userId: userId,
-        );
+        return ScheduleBookingView(userId: userId);
       },
     ),
-
     GetPage(
       name: locationSplash,
       page: () {
         final args = Get.arguments;
-
         String userId = '';
 
         if (args is String) {
           userId = args;
         } else if (args is Map<String, dynamic>) {
           userId =
-              (args['userId'] ??
-                  args['userID'] ??
-                  '')
-                  .toString();
+              (args['userId'] ?? args['userID'] ?? '').toString();
         } else if (args != null) {
           userId = args.toString();
         }
 
-        return LocationSplashScreen(
-          userId: userId,
-        );
+        return LocationSplashScreen(userId: userId);
       },
     ),
   ];
 
-  static double? _toDoubleOrNull(
-      dynamic value,
-      ) {
+  static double? _toDoubleOrNull(dynamic value) {
     if (value == null) return null;
-
     if (value is double) return value;
-
-    if (value is int) {
-      return value.toDouble();
-    }
-
-    if (value is String) {
-      return double.tryParse(value);
-    }
-
+    if (value is int) return value.toDouble();
+    if (value is String) return double.tryParse(value);
     return null;
   }
 }

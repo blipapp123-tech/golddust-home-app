@@ -14,6 +14,7 @@ import '../services/booking_service.dart';
 import 'plan_details_page.dart';
 import 'refer_and_earn_screen.dart';
 import 'confirm_location_map_screen.dart';
+import '../services/consumer_service_area.dart';
 import '../widgets/liquid_glass_instruction_card.dart';
 import 'add_products_for_next_visit_screen.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -34,6 +35,19 @@ class HomeView extends StatefulWidget {
   final double? latitude;
   final double? longitude;
 
+  // When true, Home opens Subscription Details and then
+  // automatically starts the reschedule flow.
+  final bool openRescheduleVisit;
+
+  // When true, Home opens the customer's current
+  // Subscription Details screen.
+  final bool openSubscriptionDetails;
+
+  // Smart deep-link destination:
+  // - active subscriber -> Subscription Details
+  // - non-subscriber -> Book Expert Visit
+  final bool openBookExpert;
+
   const HomeView({
     super.key,
     required this.userId,
@@ -43,6 +57,9 @@ class HomeView extends StatefulWidget {
     required this.locationMessage,
     this.latitude,
     this.longitude,
+    this.openRescheduleVisit = false,
+    this.openSubscriptionDetails = false,
+    this.openBookExpert = false,
   });
 
   @override
@@ -53,7 +70,168 @@ class _HomeViewState extends State<HomeView> {
   // TEMPORARY SUPPORT ROUTING
   // false = WhatsApp
   // true  = SalesIQ
-  static const bool _useSalesIQSupport = false;
+  static const bool _useSalesIQSupport = true;
+
+  bool _serviceAvailable = false;
+  bool _checkingStartupLocation = true;
+  bool _locationCheckFailed = false;
+  String _detectedLocationTitle = 'Detecting location...';
+  String _detectedLocationLine = '';
+  String _detectedLocationMessage = '';
+  double? _detectedLatitude;
+  double? _detectedLongitude;
+
+  // Existing subscribers can manage their visits even when physically away.
+  bool get _effectiveServiceAvailable =>
+      _serviceAvailable || hasActivePlan || hasPendingExpertVisit;
+
+
+  Future<void> _checkStartupLocation() async {
+    if (!mounted) return;
+
+    final userId = widget.userId.trim();
+
+    void applyLocation({
+      required double latitude,
+      required double longitude,
+      required String title,
+      required String line,
+    }) {
+      if (!mounted) return;
+
+      final available = ConsumerServiceArea.isServiceAvailable(
+        latitude,
+        longitude,
+      );
+
+      final distance = ConsumerServiceArea.distanceKm(
+        latitude,
+        longitude,
+      );
+
+      debugPrint(
+        'SERVICE AREA: lat=$latitude, lng=$longitude, '
+            'distance=${distance.toStringAsFixed(2)} km, '
+            'radius=${ConsumerServiceArea.serviceRadiusKm} km, '
+            'available=$available',
+      );
+
+      setState(() {
+        _serviceAvailable = available;
+        _checkingStartupLocation = false;
+        _locationCheckFailed = false;
+        _detectedLatitude = latitude;
+        _detectedLongitude = longitude;
+        _detectedLocationTitle = title;
+        _detectedLocationLine = line;
+        _detectedLocationMessage = available
+            ? 'Service available in your area'
+            : 'This location is outside our service area. '
+            'We will be expanding soon.';
+      });
+    }
+
+    // Priority 1: Newly confirmed location from navigation.
+    if (widget.latitude != null &&
+        widget.longitude != null &&
+        ConsumerServiceArea.isServiceAvailable(
+          widget.latitude!,
+          widget.longitude!,
+        ) == true) {
+      applyLocation(
+        latitude: widget.latitude!,
+        longitude: widget.longitude!,
+        title: widget.locationTitle,
+        line: widget.locationLine,
+      );
+      return;
+    }
+
+    // Also accept valid coordinates outside service coverage.
+    if (widget.latitude != null &&
+        widget.longitude != null &&
+        widget.latitude!.isFinite &&
+        widget.longitude!.isFinite &&
+        widget.latitude! >= -90 &&
+        widget.latitude! <= 90 &&
+        widget.longitude! >= -180 &&
+        widget.longitude! <= 180) {
+      applyLocation(
+        latitude: widget.latitude!,
+        longitude: widget.longitude!,
+        title: widget.locationTitle,
+        line: widget.locationLine,
+      );
+      return;
+    }
+
+    // Priority 2: Restore the customer's saved service address.
+    try {
+      if (userId.isNotEmpty) {
+        final prefs = await SharedPreferences.getInstance();
+
+        final savedLocation = prefs.getStringList(
+          'consumer_service_location_$userId',
+        );
+
+        if (savedLocation != null && savedLocation.length >= 4) {
+          final lat = double.tryParse(savedLocation[0]);
+          final lng = double.tryParse(savedLocation[1]);
+
+          if (lat != null &&
+              lng != null &&
+              lat.isFinite &&
+              lng.isFinite &&
+              lat >= -90 &&
+              lat <= 90 &&
+              lng >= -180 &&
+              lng <= 180) {
+            debugPrint('Restoring saved address for $userId');
+
+            applyLocation(
+              latitude: lat,
+              longitude: lng,
+              title: savedLocation[2],
+              line: savedLocation[3],
+            );
+            return;
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('Saved service address restore failed: $e');
+    }
+
+    // Priority 3: Use GPS for customers without a saved address.
+    try {
+      final detected = await ConsumerLocationDetector.detect();
+
+      applyLocation(
+        latitude: detected.latitude,
+        longitude: detected.longitude,
+        title: detected.title,
+        line: detected.line,
+      );
+    } catch (error) {
+      debugPrint('Startup location detection failed: $error');
+
+      if (!mounted) return;
+
+      setState(() {
+        _checkingStartupLocation = false;
+        _locationCheckFailed = true;
+        _serviceAvailable = false;
+        _detectedLocationTitle = 'Select your location';
+        _detectedLocationLine = '';
+        _detectedLatitude = null;
+        _detectedLongitude = null;
+        _detectedLocationMessage =
+        'Could not detect your location. '
+            'Please select your service address manually.';
+      });
+    }
+  }
+
 
   bool hasActivePlan = false;
   bool hasPendingExpertVisit = false;
@@ -77,6 +255,13 @@ class _HomeViewState extends State<HomeView> {
   List<Map<String, dynamic>> _locationPredictions = [];
   late final VideoPlayerController _transformVideoController;
   bool _isTransformVideoReady = false;
+
+  // Prevent deep links from reopening their destination
+  // after refreshes/rebuilds.
+  bool _deepLinkRescheduleHandled = false;
+  bool _deepLinkSubscriptionHandled = false;
+  bool _deepLinkBookExpertHandled = false;
+
   static const String _googlePlacesApiKey = 'AIzaSyAijxsBur5n7sI4lhgQu5gAGYzX4cgWflg';
   final List<Map<String, String>> _transformItems = [
     {
@@ -121,10 +306,11 @@ class _HomeViewState extends State<HomeView> {
     _startTransformCarousel();
     _initTransformVideo();
 
-    if (widget.isServiceAvailable) {
-      _loadCachedBookingInstantly();
-      _fetchActiveSubscription();
-    }
+    // Always load existing subscription data; service coverage must not
+    // prevent a current customer from managing a previously booked service.
+    _loadCachedBookingInstantly();
+    _fetchActiveSubscription();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _checkStartupLocation());
   }
 
   @override
@@ -1132,6 +1318,117 @@ class _HomeViewState extends State<HomeView> {
     return '';
   }
 
+  void _maybeOpenDeepLinkedSubscription() {
+    if (!widget.openSubscriptionDetails ||
+        _deepLinkSubscriptionHandled ||
+        !mounted) {
+      return;
+    }
+
+    if (_activeBooking == null) {
+      return;
+    }
+
+    _deepLinkSubscriptionHandled = true;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+
+      debugPrint(
+        '🔗 Opening Subscription Details from deep link',
+      );
+
+      _openManageBooking();
+    });
+  }
+
+  void _maybeOpenDeepLinkedBookExpert() {
+    if (!widget.openBookExpert ||
+        _deepLinkBookExpertHandled ||
+        !mounted) {
+      return;
+    }
+
+    _deepLinkBookExpertHandled = true;
+
+    // Existing subscriber:
+    // take them to their current Subscription Details instead
+    // of allowing another expert-visit booking journey.
+    if (_activeBooking != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+
+        debugPrint(
+          '🔗 /book-expert: active subscription found. '
+              'Opening Subscription Details.',
+        );
+
+        _openManageBooking();
+      });
+
+      return;
+    }
+
+    // No active subscription:
+    // continue to the existing Book Expert Visit screen.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+
+      final userId = _resolvedUserId.isNotEmpty
+          ? _resolvedUserId
+          : widget.userId;
+
+      debugPrint(
+        '🔗 /book-expert: no active subscription. '
+            'Opening Book Expert Visit for userId=$userId',
+      );
+
+      Get.toNamed(
+        AppRoutes.scheduleBooking,
+        arguments: {
+          'userId': userId,
+        },
+      );
+    });
+  }
+
+  void _maybeOpenDeepLinkedReschedule() {
+    if (!widget.openRescheduleVisit ||
+        _deepLinkRescheduleHandled ||
+        !mounted) {
+      return;
+    }
+
+    _deepLinkRescheduleHandled = true;
+
+    if (_activeBooking == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'No active subscription found to reschedule.',
+            ),
+          ),
+        );
+      });
+      return;
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+
+      debugPrint(
+        '🔗 Opening Subscription Details for reschedule deep link',
+      );
+
+      _openManageBooking(
+        autoOpenReschedule: true,
+      );
+    });
+  }
+
   Future<void> _fetchActiveSubscription() async {
     if (!mounted) return;
 
@@ -1466,6 +1763,19 @@ class _HomeViewState extends State<HomeView> {
           _cartItems = [];
         });
       }
+
+      // Open Subscription Details directly when requested by deep link.
+      _maybeOpenDeepLinkedSubscription();
+
+      // Smart /book-expert deep link:
+      // active subscriber -> Subscription Details
+      // non-subscriber -> Book Expert Visit.
+      _maybeOpenDeepLinkedBookExpert();
+
+      // For /reschedule-visit deep links, build the same navigation
+      // stack as the normal in-app flow:
+      // Home -> Subscription Details -> Reschedule Visit.
+      _maybeOpenDeepLinkedReschedule();
     } catch (e) {
       debugPrint('❌ _fetchActiveSubscription error: $e');
 
@@ -2210,9 +2520,13 @@ class _HomeViewState extends State<HomeView> {
                             title: 'Add address',
                             onTap: () {
                               Navigator.pop(context);
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(
-                                  content: Text('Add address flow will open here.'),
+
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                  builder: (_) => ConfirmLocationMapScreen(
+                                    userId: widget.userId,
+                                  ),
                                 ),
                               );
                             },
@@ -2292,9 +2606,9 @@ class _HomeViewState extends State<HomeView> {
                                     crossAxisAlignment: WrapCrossAlignment.center,
                                     children: [
                                       Text(
-                                        widget.locationTitle.isEmpty
+                                        _detectedLocationTitle.isEmpty
                                             ? 'Home'
-                                            : widget.locationTitle,
+                                            : _detectedLocationTitle,
                                         style: AppTextStyles.bodyLarge.copyWith(
                                           fontWeight: FontWeight.w800,
                                           color: AppColors.primaryColor,
@@ -2322,9 +2636,9 @@ class _HomeViewState extends State<HomeView> {
                                   ),
                                   const SizedBox(height: 8),
                                   Text(
-                                    widget.locationLine.isEmpty
+                                    _detectedLocationLine.isEmpty
                                         ? 'Detected location'
-                                        : widget.locationLine,
+                                        : _detectedLocationLine,
                                     style: AppTextStyles.body.copyWith(
                                       height: 1.4,
                                       fontWeight: FontWeight.w500,
@@ -2340,6 +2654,9 @@ class _HomeViewState extends State<HomeView> {
                                         MaterialPageRoute(
                                           builder: (_) => ConfirmLocationMapScreen(
                                             userId: widget.userId,
+                                            initialLatitude: _detectedLatitude,
+                                            initialLongitude: _detectedLongitude,
+                                            initialAddress: _detectedLocationLine,
                                           ),
                                         ),
                                       );
@@ -2416,7 +2733,9 @@ class _HomeViewState extends State<HomeView> {
     );
   }
 
-  Future<void> _openManageBooking() async {
+  Future<void> _openManageBooking({
+    bool autoOpenReschedule = false,
+  }) async {
     Map<String, dynamic>? booking = _activeBooking;
 
     if (booking == null) {
@@ -2476,10 +2795,11 @@ class _HomeViewState extends State<HomeView> {
           canModifyVisit: _canModifyVisit,
           getVisitModificationCutoffText: _getVisitModificationCutoffText,
           getCutoffDateString: _getCutoffDateString,
+          autoOpenReschedule: autoOpenReschedule,
         ),
       ),
     ).then((result) async {
-      if (widget.isServiceAvailable) {
+      if (_effectiveServiceAvailable) {
         await _fetchActiveSubscription();
       }
 
@@ -2525,7 +2845,7 @@ class _HomeViewState extends State<HomeView> {
         ),
       ),
     ).then((_) async {
-      if (widget.isServiceAvailable) {
+      if (_effectiveServiceAvailable) {
         await _fetchActiveSubscription();
       }
     });
@@ -2752,7 +3072,7 @@ class _HomeViewState extends State<HomeView> {
   Future<void> _handleRefresh() async {
     final futures = <Future<void>>[];
 
-    if (widget.isServiceAvailable) {
+    if (_effectiveServiceAvailable) {
       futures.add(_fetchActiveSubscription());
       futures.add(
         _flashSaleKey.currentState?.refresh(silent: true) ??
@@ -2815,7 +3135,7 @@ class _HomeViewState extends State<HomeView> {
                         const SizedBox(height: 12),
                         _buildHeroBanner(),
 
-                        if (widget.isServiceAvailable)
+                        if (_effectiveServiceAvailable && !_checkingStartupLocation)
                           FlashSaleHomeSection(
                             key: _flashSaleKey,
                             userID: _resolvedUserId.isNotEmpty
@@ -2825,7 +3145,7 @@ class _HomeViewState extends State<HomeView> {
 
                         const SizedBox(height: 18),
 
-                        if (widget.isServiceAvailable &&
+                        if (_effectiveServiceAvailable &&
                             _isFetchingSubscription &&
                             _activeBooking == null &&
                             _pendingExpertVisit == null) ...[
@@ -2833,14 +3153,14 @@ class _HomeViewState extends State<HomeView> {
                           const SizedBox(height: 18),
                         ],
 
-                        if (widget.isServiceAvailable &&
+                        if (_effectiveServiceAvailable &&
                             hasActivePlan &&
                             _activeBooking != null) ...[
                           _buildCurrentSubscriptionCard(_activeBooking!),
                           const SizedBox(height: 18),
                         ],
 
-                        if (widget.isServiceAvailable &&
+                        if (_effectiveServiceAvailable &&
                             !hasActivePlan &&
                             hasPendingExpertVisit &&
                             _pendingExpertVisit != null) ...[
@@ -2848,7 +3168,7 @@ class _HomeViewState extends State<HomeView> {
                           const SizedBox(height: 18),
                         ],
 
-                        if (widget.isServiceAvailable) ...[
+                        if (_effectiveServiceAvailable) ...[
                           if (!_isFetchingSubscription) ...[
                             _buildQuickActionsGrid(),
                             const SizedBox(height: 24),
@@ -2905,7 +3225,17 @@ class _HomeViewState extends State<HomeView> {
                           ),
                         ] else ...[
                           const SizedBox(height: 40),
-                          _buildLocationUnavailableCard(),
+                          if (_checkingStartupLocation)
+                            const Padding(
+                              padding: EdgeInsets.all(32),
+                              child: Column(children: [
+                                CircularProgressIndicator(color: AppColors.primaryColor),
+                                SizedBox(height: 12),
+                                Text('Checking service availability for your location...'),
+                              ]),
+                            )
+                          else
+                            _buildLocationUnavailableCard(),
                           SizedBox(
                             height: MediaQuery.of(context).padding.bottom + 150,
                           ),
@@ -2953,9 +3283,9 @@ class _HomeViewState extends State<HomeView> {
                           children: [
                             Flexible(
                               child: Text(
-                                widget.locationTitle.isEmpty
+                                _detectedLocationTitle.isEmpty
                                     ? 'Your location'
-                                    : widget.locationTitle,
+                                    : _detectedLocationTitle,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: AppTextStyles.bodyLarge.copyWith(
@@ -2974,9 +3304,9 @@ class _HomeViewState extends State<HomeView> {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          widget.locationLine.isEmpty
+                          _detectedLocationLine.isEmpty
                               ? 'Detected location'
-                              : widget.locationLine,
+                              : _detectedLocationLine,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: AppTextStyles.caption.copyWith(
@@ -4121,8 +4451,10 @@ class _HomeViewState extends State<HomeView> {
               ),
             ),
             const SizedBox(height: 16),
-            const Text(
-              'Currently not available in your location',
+            Text(
+              _locationCheckFailed
+                  ? 'Select your location'
+                  : 'Currently not available in your location',
               textAlign: TextAlign.center,
               style: TextStyle(
                 fontSize: 20,
@@ -4132,9 +4464,11 @@ class _HomeViewState extends State<HomeView> {
             ),
             const SizedBox(height: 10),
             Text(
-              widget.locationMessage.isEmpty
-                  ? 'Our gardening service is currently available only in Noida.'
-                  : widget.locationMessage,
+              _detectedLocationMessage.isEmpty
+                  ? _locationCheckFailed
+                  ? 'Allow location access or choose your service address manually.'
+                  : 'Our gardening service is available within 10 km of our Sector 108 hub.'
+                  : _detectedLocationMessage,
               textAlign: TextAlign.center,
               style: const TextStyle(
                 fontSize: 14,
@@ -4143,8 +4477,10 @@ class _HomeViewState extends State<HomeView> {
               ),
             ),
             const SizedBox(height: 18),
-            const Text(
-              'We currently serve selected areas in Noida. Please check back soon as we expand to more locations.',
+            Text(
+              _locationCheckFailed
+                  ? 'We could not determine your location automatically.'
+                  : 'We currently serve locations within a 10 km radius of our Sector 108 hub. Please check back as we expand.',
               textAlign: TextAlign.center,
               style: TextStyle(
                 fontSize: 14,
@@ -4500,7 +4836,7 @@ class _HomeViewState extends State<HomeView> {
                   builder: (_) => PlanDetailsPage(
                     plan: plan,
                     userId: _resolvedUserId.isNotEmpty ? _resolvedUserId : widget.userId,
-                    isServiceAvailable: widget.isServiceAvailable,
+                    isServiceAvailable: _effectiveServiceAvailable,
                     hasActiveBooking: hasActivePlan || hasPendingExpertVisit,
                   ),
                 ),
@@ -4581,7 +4917,7 @@ class _HomeViewState extends State<HomeView> {
                               builder: (_) => PlanDetailsPage(
                                 plan: plan,
                                 userId: _resolvedUserId.isNotEmpty ? _resolvedUserId : widget.userId,
-                                isServiceAvailable: widget.isServiceAvailable,
+                                isServiceAvailable: _effectiveServiceAvailable,
                                 hasActiveBooking: hasActivePlan || hasPendingExpertVisit,
                               ),
                             ),

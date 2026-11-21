@@ -1028,9 +1028,9 @@ class _LoginScreenState extends State<LoginScreen> {
       AppRoutes.home,
       arguments: {
         'userId': maaliUserId,
-        'isServiceAvailable': true,
-        'locationTitle': 'Noida',
-        'locationLine': 'Noida, Uttar Pradesh',
+        'isServiceAvailable': false,
+        'locationTitle': 'Detecting location...',
+        'locationLine': '',
         'locationMessage': '',
         'latitude': null,
         'longitude': null,

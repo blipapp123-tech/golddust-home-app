@@ -1,3 +1,4 @@
+
 import 'dart:async';
 import 'dart:io';
 import 'salesiq_keys.dart';
@@ -18,6 +19,15 @@ class SalesIQService {
   static const String _registeredVisitorPrefsKey =
       'salesiq_registered_visitor_id';
 
+  /*
+   * Event-driven cache of the currently OPEN SalesIQ chat.
+   *
+   * v2 is intentional: it ignores any stale chat ID that may have
+   * been written by the previous polling/cached-chat experiment.
+   */
+  static const String _activeChatPrefsKeyPrefix =
+      'salesiq_active_chat_v2_';
+
   // ============================================================
   // SDK STATE
   // ============================================================
@@ -31,6 +41,32 @@ class SalesIQService {
   String? _visitorInformationStartedFor;
 
   bool _supportLaunchInProgress = false;
+
+  // Wait for the SDK's chatClosed event instead of awaiting endChat(),
+  // whose MethodChannel Future can remain pending after the chat closes.
+  final Map<String, Completer<void>> _pendingChatClosures = {};
+
+  StreamSubscription<dynamic>? _chatEventSubscription;
+  StreamSubscription<dynamic>? _salesIqEventSubscription;
+
+  /*
+   * Incremented whenever SalesIQ tells us that a chat VIEW actually
+   * opened. This lets us detect the silent no-op case where
+   * openChatWithID() is requested but no ChatActivity appears.
+   */
+  int _chatViewOpenSequence = 0;
+  String _lastOpenedChatViewId = '';
+
+  /*
+   * Keep the active chat ID only for this running app session.
+   * Persisting it across app launches caused old chat IDs to be
+   * reused the next day even when Mobilisten could no longer open
+   * them.
+   */
+  String _activeChatIdThisSession = '';
+  bool _didAttemptSessionRecovery = false;
+
+  String _currentGoldDustUserId = '';
 
   bool get isInitialized => _isInitialized;
 
@@ -103,13 +139,60 @@ class SalesIQService {
         accessKey: accessKey,
       );
 
+      debugPrint(
+        'ℹ️ Initializing SalesIQ SDK...',
+      );
+
       await ZohoSalesIQ.initialize(
         configuration,
+      ).timeout(
+        const Duration(seconds: 15),
+      );
+
+      debugPrint(
+        '✅ SalesIQ native SDK initialize returned',
+      );
+
+      /*
+       * IMPORTANT:
+       *
+       * Do NOT await setLanguage().
+       *
+       * On the current Mobilisten Flutter build this native Future
+       * can remain pending even after the setting is applied. In the
+       * previous version openSupport() therefore stayed blocked in
+       * initialize(), which is why every tap only printed:
+       *
+       *   SalesIQ support launch already in progress
+       *
+       * Fire it in the background instead so it can never prevent
+       * the support window from opening.
+       */
+      _runDetachedOperation(
+        label: 'language',
+        operation: ZohoSalesIQ.setLanguage(
+          'en',
+        ),
       );
 
       ZohoSalesIQ.launcher.show(
         VisibilityMode.never,
       );
+
+      /*
+       * Listen to SalesIQ's own chat lifecycle events.
+       *
+       * This is much safer than polling getChats() after the native
+       * screen closes. chatOpened gives us the real SDK chat ID and
+       * chatClosed tells us exactly when that ID must be removed.
+       */
+      _ensureChatEventListener();
+
+      /*
+       * GoldDust customers are already authenticated in our app.
+       * Never ask them for Name / Email again before support starts.
+       */
+      _disablePreChatForm();
 
       _runDetachedOperation(
         label: 'conversation visibility',
@@ -123,6 +206,19 @@ class SalesIQService {
       debugPrint(
         '✅ SalesIQ initialized successfully',
       );
+    } on TimeoutException catch (error, stackTrace) {
+      _isInitialized = false;
+      _initializationFuture = null;
+
+      debugPrint(
+        '❌ SalesIQ initialization timed out: $error',
+      );
+
+      debugPrintStack(
+        stackTrace: stackTrace,
+      );
+
+      rethrow;
     } catch (error, stackTrace) {
       _isInitialized = false;
       _initializationFuture = null;
@@ -157,12 +253,24 @@ class SalesIQService {
 
     _supportLaunchInProgress = true;
 
+    // Do not release the tap lock on a fixed four-second watchdog:
+    // the native recovery is still running and another tap would race it.
+    // All awaited native preparation operations below have bounded waits.
+
     try {
       // ----------------------------------------------------------
       // STEP 1: Ensure SDK is initialized
       // ----------------------------------------------------------
 
+      debugPrint(
+        'ℹ️ Support tap: ensuring SalesIQ is initialized...',
+      );
+
       await initialize();
+
+      debugPrint(
+        '✅ Support tap: SalesIQ initialization ready',
+      );
 
       final prefs = await SharedPreferences.getInstance();
 
@@ -198,6 +306,21 @@ class SalesIQService {
           'Logged-in customer ID was not found.',
         );
       }
+
+      if (_currentGoldDustUserId != userId) {
+        _activeChatIdThisSession = '';
+        _didAttemptSessionRecovery = false;
+      }
+
+      _currentGoldDustUserId = userId;
+
+      /*
+       * Clean up chat IDs written by older versions. V14 does not
+       * persist active chat IDs anymore.
+       */
+      await prefs.remove(
+        '$_activeChatPrefsKeyPrefix$userId',
+      );
 
       debugPrint(
         'ℹ️ Opening SalesIQ for customer: $userId',
@@ -250,26 +373,32 @@ class SalesIQService {
       }
 
       // ----------------------------------------------------------
-      // STEP 6: Update visitor information
+      // STEP 6: Apply visitor information BEFORE opening chat
       // ----------------------------------------------------------
 
       /*
-       * Do NOT wait for these before opening chat.
+       * Re-apply this every time Support is opened.
        *
-       * We previously saw some setVisitor... Futures remain
-       * pending even though the data reached SalesIQ.
+       * Mobilisten visitor setter Futures can remain pending even
+       * after the native SDK has received the values, so these calls
+       * are deliberately detached. We then give the native SDK a
+       * short moment to receive them before starting a new chat.
        */
-      unawaited(
-        _updateVisitorInformationAfterLaunch(
-          userId: userId,
-          phone: phone,
-          userName: userName,
-          email: email,
-        ),
+      _disablePreChatForm();
+
+      _applyVisitorInformationBeforeChat(
+        userId: userId,
+        phone: phone,
+        userName: userName,
+        email: email,
+      );
+
+      await Future<void>.delayed(
+        const Duration(milliseconds: 400),
       );
 
       // ----------------------------------------------------------
-      // STEP 7: Open current conversation or new chat
+      // STEP 7: Launch GoldDust Support Assistant only
       // ----------------------------------------------------------
 
       /*
@@ -278,8 +407,19 @@ class SalesIQService {
        * Some SalesIQ UI Futures remain alive until the native
        * activity closes.
        */
-      unawaited(
-        _openBestSupportConversation(),
+      // Wait only for the trigger/setup, never for the native chat view
+      // to close. Preparation errors can then reach the HomeView snackbar.
+      await _openBestSupportConversation(userId: userId);
+
+      /*
+       * At this point preparation is complete and the native chat
+       * launch has been handed off. Do not keep the Home button
+       * locked while SalesIQ owns the UI lifecycle.
+       */
+      _supportLaunchInProgress = false;
+
+      debugPrint(
+        'ℹ️ SalesIQ support preparation completed; tap lock released',
       );
     } catch (error, stackTrace) {
       _supportLaunchInProgress = false;
@@ -377,271 +517,413 @@ class SalesIQService {
   }
 
   // ============================================================
-  // OPEN CHAT
+  // SALESIQ CHAT EVENTS
   // ============================================================
 
-  Future<void> _openBestSupportConversation() async {
-    try {
-      debugPrint(
-        'ℹ️ Looking for an active SalesIQ conversation...',
-      );
-
-      String? activeChatId;
-
-      try {
-        /*
-         * Ask SalesIQ directly every time.
-         *
-         * Never use a permanently saved/local chat ID.
-         */
-        final chats = await ZohoSalesIQ.getChats().timeout(
-          const Duration(seconds: 8),
-        );
-
-        debugPrint(
-          'ℹ️ SalesIQ conversations found: ${chats.length}',
-        );
-
-        /*
-         * Prefer a currently active conversation.
-         *
-         * Possible active statuses include:
-         * open
-         * connected
-         * waiting
-         */
-        for (final chat in chats) {
-          final rawId = chat.id.toString().trim();
-
-          final status =
-          chat.status.toString().trim().toLowerCase();
-
-          debugPrint(
-            'ℹ️ SalesIQ chat => '
-                'id=$rawId, '
-                'status=$status, '
-                'question=${chat.question}',
-          );
-
-          if (rawId.isEmpty || rawId == 'null') {
-            continue;
-          }
-
-          final isActive =
-              status.contains('open') ||
-                  status.contains('connected') ||
-                  status.contains('waiting');
-
-          if (isActive) {
-            activeChatId = rawId;
-
-            break;
-          }
-        }
-      } on TimeoutException catch (error) {
-        /*
-         * Failure to retrieve old chats must NOT prevent the
-         * customer from contacting support.
-         */
-        debugPrint(
-          '⚠️ SalesIQ getChats timeout: $error',
-        );
-      } on PlatformException catch (error, stackTrace) {
-        /*
-         * For example, past conversations may be disabled.
-         * In this case we'll simply open a fresh chat.
-         */
-        debugPrint(
-          '⚠️ SalesIQ getChats platform error: '
-              'code=${error.code}, message=${error.message}',
-        );
-
-        debugPrintStack(
-          stackTrace: stackTrace,
-        );
-      } catch (error, stackTrace) {
-        debugPrint(
-          '⚠️ SalesIQ getChats failed: $error',
-        );
-
-        debugPrintStack(
-          stackTrace: stackTrace,
-        );
-      }
-
-      // ----------------------------------------------------------
-      // ACTIVE CHAT EXISTS
-      // ----------------------------------------------------------
-
-      if (activeChatId != null &&
-          activeChatId.trim().isNotEmpty) {
-        debugPrint(
-          '✅ Opening active SalesIQ chat: $activeChatId',
-        );
-
-        _launchExistingChat(
-          activeChatId,
-        );
-
-        return;
-      }
-
-      // ----------------------------------------------------------
-      // NO ACTIVE CHAT
-      // ----------------------------------------------------------
-
-      /*
-       * Previous conversations may exist but if they are closed
-       * or missed we do NOT reopen them automatically.
-       *
-       * Starting Support now creates a fresh support request.
-       */
-      debugPrint(
-        'ℹ️ No active SalesIQ chat found. '
-            'Opening a new conversation.',
-      );
-
-      _launchNewChat();
-    } catch (error, stackTrace) {
-      debugPrint(
-        '❌ Unable to determine SalesIQ conversation: $error',
-      );
-
-      debugPrintStack(
-        stackTrace: stackTrace,
-      );
-
-      /*
-       * Last-resort fallback:
-       * Always try to give the customer a new chat.
-       */
-      _launchNewChat();
+  void _ensureChatEventListener() {
+    if (_chatEventSubscription != null) {
+      return;
     }
-  }
 
-  // ============================================================
-  // LAUNCH EXISTING CHAT
-  // ============================================================
-
-  void _launchExistingChat(
-      String chatId,
-      ) {
-    try {
-      /*
-       * Do not await this Future.
-       *
-       * The native method can remain pending while the chat
-       * Activity is on screen.
-       */
-      final future = ZohoSalesIQ.openChatWithID(
-        chatId,
-      );
-
-      unawaited(
-        future.then<void>(
-              (_) {
-            debugPrint(
-              'ℹ️ Existing SalesIQ chat lifecycle completed: '
-                  '$chatId',
-            );
+    _chatEventSubscription =
+        ZohoSalesIQ.chatEventChannel.listen(
+              (event) {
+            if (event is Map) {
+              unawaited(
+                _handleChatEvent(
+                  Map<String, dynamic>.from(event),
+                ),
+              );
+            }
           },
-          onError: (
-              Object error,
-              StackTrace stackTrace,
-              ) {
+          onError: (Object error, StackTrace stackTrace) {
             debugPrint(
-              '⚠️ Existing SalesIQ chat lifecycle error: '
-                  '$error',
+              '⚠️ SalesIQ chatEventChannel error: $error',
             );
 
             debugPrintStack(
               stackTrace: stackTrace,
             );
           },
-        ),
-      );
-    } catch (error, stackTrace) {
+        );
+
+    debugPrint(
+      '✅ SalesIQ chat lifecycle listener attached',
+    );
+
+    if (_salesIqEventSubscription == null) {
+      _salesIqEventSubscription =
+          ZohoSalesIQ.eventChannel.listen(
+                (event) {
+              if (event is! Map) {
+                return;
+              }
+
+              final map =
+              Map<String, dynamic>.from(event);
+
+              final eventName =
+              (map['eventName'] ?? '')
+                  .toString()
+                  .trim();
+
+              final normalized =
+              eventName.toLowerCase();
+
+              if (normalized == 'chatviewopened') {
+                final chatId =
+                (map['chatID'] ??
+                    map['chatId'] ??
+                    '')
+                    .toString()
+                    .trim();
+
+                _chatViewOpenSequence += 1;
+                _lastOpenedChatViewId = chatId;
+
+                debugPrint(
+                  '✅ SalesIQ chat view actually opened: '
+                      'chatId=$chatId, seq=$_chatViewOpenSequence',
+                );
+              }
+
+              if (normalized == 'chatviewclosed') {
+                final chatId =
+                (map['chatID'] ??
+                    map['chatId'] ??
+                    '')
+                    .toString()
+                    .trim();
+
+                debugPrint(
+                  'ℹ️ SalesIQ chat view closed: $chatId',
+                );
+              }
+            },
+            onError: (
+                Object error,
+                StackTrace stackTrace,
+                ) {
+              debugPrint(
+                '⚠️ SalesIQ eventChannel error: $error',
+              );
+
+              debugPrintStack(
+                stackTrace: stackTrace,
+              );
+            },
+          );
+
       debugPrint(
-        '❌ Failed to launch existing SalesIQ chat: $error',
+        '✅ SalesIQ UI event listener attached',
       );
+    }
+  }
 
-      debugPrintStack(
-        stackTrace: stackTrace,
-      );
+  Future<void> _handleChatEvent(
+      Map<String, dynamic> event,
+      ) async {
+    final eventName =
+        event['eventName']?.toString().trim() ?? '';
 
-      _launchNewChat();
+    final rawChat = event['chat'];
+
+    String chatId = '';
+
+    if (rawChat is Map) {
+      chatId =
+          rawChat['id']?.toString().trim() ?? '';
+    }
+
+    debugPrint(
+      'ℹ️ SalesIQ chat event: '
+          'event=$eventName, chatId=$chatId',
+    );
+
+    if (eventName == 'chatOpened' ||
+        eventName == 'chatAttended' ||
+        eventName == 'chatReopened') {
+      if (chatId.isNotEmpty &&
+          chatId != 'null') {
+        _activeChatIdThisSession = chatId;
+
+        debugPrint(
+          '✅ Active SalesIQ chat remembered for this app session: '
+              '$chatId',
+        );
+      }
 
       return;
     }
 
-    /*
-     * Release the tap lock after native UI has had time to launch.
-     *
-     * We deliberately do NOT wait for the chat Activity to close.
-     */
-    _releaseSupportLaunchLock();
+    if (eventName == 'chatClosed' ||
+        eventName == 'chatMissed') {
+      if (chatId.isEmpty ||
+          chatId == _activeChatIdThisSession) {
+        _activeChatIdThisSession = '';
+
+        // Allow recovery on the next Support tap
+        _didAttemptSessionRecovery = false;
+      }
+
+      final closure = _pendingChatClosures.remove(chatId);
+      if (closure != null && !closure.isCompleted) {
+        closure.complete();
+      }
+
+      debugPrint(
+        '✅ Ended SalesIQ chat cleared from session state',
+      );
+    }
   }
 
   // ============================================================
-  // LAUNCH NEW CHAT
+  // OPEN GOLD DUST SUPPORT ASSISTANT ONLY
   // ============================================================
 
-  void _launchNewChat() {
+  // This is the exact custom action configured in SalesIQ for
+  // GoldDust Support Assistant (confirmed in the bot configuration).
+  static const String _supportBotAction = 'gold_dust_support';
+  static const String _supportBotName = 'GoldDust Support Assistant';
+
+  Future<void> _openBestSupportConversation({
+    required String userId,
+  }) async {
+    final rememberedId = _activeChatIdThisSession.trim();
+
+    if (rememberedId.isNotEmpty) {
+      try {
+        final chats = await ZohoSalesIQ.getChats()
+            .timeout(const Duration(seconds: 5));
+
+        for (final chat in chats) {
+          final id = chat.id?.toString().trim() ?? '';
+
+          if (id != rememberedId) continue;
+
+          final active = _isActiveSupportChatStatus(chat.status);
+
+          if (active) {
+            debugPrint(
+              '✅ Reopening existing GoldDust Support chat: $id',
+            );
+            _openChatWindow(id);
+            return;
+          }
+        }
+
+        // Remembered conversation is no longer active.
+        _activeChatIdThisSession = '';
+      } catch (error) {
+        debugPrint(
+          '⚠️ Unable to verify remembered support chat: $error',
+        );
+        // Do not clear the remembered ID on a transient SDK failure.
+        rethrow;
+      }
+    }
+
+    // Recover an existing support conversation after app restart
+    // or if Dart session state was reset.
+    if (!_didAttemptSessionRecovery) {
+      _didAttemptSessionRecovery = true;
+
+      final chats = await ZohoSalesIQ.getChats()
+          .timeout(const Duration(seconds: 5));
+
+      for (final chat in chats) {
+        if (!_isActiveSupportChatStatus(chat.status)) continue;
+
+        final id = chat.id?.toString().trim() ?? '';
+        if (id.isEmpty || id == 'null') continue;
+
+        final attender =
+            chat.attenderName?.toString().trim().toLowerCase() ?? '';
+
+        final department =
+            chat.departmentName?.toString().trim().toLowerCase() ?? '';
+
+        if (
+        attender == _supportBotName.toLowerCase() ||
+            (
+                attender == 'gold dust gardening' &&
+                    department == 'visit operations'
+            )
+        ) {
+          debugPrint('✅ Recovering existing GoldDust chat: $id');
+
+          _activeChatIdThisSession = id;
+          _openChatWindow(id);
+          return;
+        }
+      }
+    }
+
+    // No verified support conversation: start a new one.
+    await _startSupportBot(
+      userId: userId,
+      allowRecovery: true,
+    );
+  }
+
+  bool _isActiveSupportChatStatus(SIQChatStatus? status) {
+    return status == SIQChatStatus.open ||
+        status == SIQChatStatus.connected ||
+        status == SIQChatStatus.waiting ||
+        status == SIQChatStatus.triggered ||
+        status == SIQChatStatus.proactive;
+  }
+
+  Future<void> _startSupportBot({
+    required String userId,
+    required bool allowRecovery,
+  }) async {
     try {
-      final future = ZohoSalesIQ.openNewChat();
+      _disablePreChatForm();
 
-      unawaited(
-        future.then<void>(
-              (_) {
-            debugPrint(
-              'ℹ️ New SalesIQ chat lifecycle completed',
+      final before = _chatViewOpenSequence;
+      final chat = await ZohoSalesIQ.chat
+          .initiateWithTrigger(_supportBotAction)
+          .timeout(const Duration(seconds: 12));
+
+      final chatId = chat?.id?.toString().trim() ?? '';
+      if (chatId.isEmpty || chatId == 'null') {
+        throw StateError('SalesIQ returned no chat ID for $_supportBotAction');
+      }
+
+      _activeChatIdThisSession = chatId;
+      debugPrint('✅ $_supportBotName triggered. Chat ID: $chatId');
+
+      // Some native SDK versions display ChatActivity while the trigger
+      // Future completes. Only explicitly open if no view-open event arrived.
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      if (_chatViewOpenSequence == before) {
+        _openChatWindow(chatId);
+      }
+    } on PlatformException catch (error) {
+      debugPrint('⚠️ Support bot trigger error: ${error.code}: ${error.message}');
+      if (allowRecovery && error.code == '715') {
+        await _handleExistingOpenChat(userId: userId);
+        return;
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> _handleExistingOpenChat({
+    required String userId,
+  }) async {
+    // 715 means SalesIQ refuses a new conversation while another is open.
+    // Never blindly reopen that other chat: it could be a WhatsApp bot.
+    final chats = await ZohoSalesIQ.getChats()
+        .timeout(const Duration(seconds: 5));
+
+    for (final chat in chats) {
+      final isActive = chat.status == SIQChatStatus.open ||
+          chat.status == SIQChatStatus.connected ||
+          chat.status == SIQChatStatus.waiting ||
+          chat.status == SIQChatStatus.triggered ||
+          chat.status == SIQChatStatus.proactive;
+      if (!isActive) continue;
+
+      final chatId = chat.id?.toString().trim() ?? '';
+      if (chatId.isEmpty || chatId == 'null') continue;
+
+      final attender = chat.attenderName?.toString().trim() ?? '';
+      final department = chat.departmentName?.toString().trim() ?? '';
+      debugPrint('ℹ️ Active chat $chatId: attender=$attender, department=$department, bot=${chat.isBotAttender}');
+
+      if (
+      chatId == _activeChatIdThisSession ||
+          attender.toLowerCase() ==
+              _supportBotName.toLowerCase() ||
+          (
+              attender.toLowerCase() == 'gold dust gardening' &&
+                  department.toLowerCase() == 'visit operations'
+          )
+      ) {
+        // Proven support-assistant chat, so it is safe to reopen.
+        _activeChatIdThisSession = chatId;
+        debugPrint('✅ Reopening verified $_supportBotName conversation');
+        _openChatWindow(chatId);
+        return;
+      }
+
+      // Automatically retire only a positively identified legacy WhatsApp
+      // bot chat. Do not end unidentified chats or live human conversations.
+      if (chat.isBotAttender == true &&
+          attender.toLowerCase().contains('whatsapp')) {
+        debugPrint('ℹ️ Ending old WhatsApp bot chat $chatId before support launch');
+
+        // Register BEFORE invoking endChat so we cannot miss a fast
+        // chatClosed callback. In this SDK, endChat's Future sometimes
+        // never completes even though chatClosed arrives successfully.
+        final closeEvent = Completer<void>();
+        _pendingChatClosures[chatId] = closeEvent;
+        _runDetachedOperation(
+          label: 'closing old WhatsApp bot chat $chatId',
+          operation: ZohoSalesIQ.endChat(chatId),
+        );
+
+        try {
+          await closeEvent.future.timeout(const Duration(seconds: 4));
+          debugPrint('✅ Old WhatsApp chat $chatId closed; launching support');
+        } on TimeoutException {
+          // Do not start another chat until the SDK confirms the old
+          // chat is actually gone; otherwise trigger 715 recurs.
+          debugPrint('⚠️ No chatClosed event for $chatId; checking SDK state');
+          final latest = await ZohoSalesIQ.getChats()
+              .timeout(const Duration(seconds: 5));
+          final stillOpen = latest.any((item) {
+            final sameId = item.id?.toString().trim() == chatId;
+            final active = item.status == SIQChatStatus.open ||
+                item.status == SIQChatStatus.connected ||
+                item.status == SIQChatStatus.waiting ||
+                item.status == SIQChatStatus.triggered ||
+                item.status == SIQChatStatus.proactive;
+            return sameId && active;
+          });
+          if (stillOpen) {
+            throw StateError(
+              'Previous WhatsApp chat is still open. '
+                  'Please try Support again after closing it.',
             );
-          },
-          onError: (
-              Object error,
-              StackTrace stackTrace,
-              ) {
-            debugPrint(
-              '⚠️ New SalesIQ chat lifecycle error: $error',
-            );
+          }
+        } finally {
+          if (identical(_pendingChatClosures[chatId], closeEvent)) {
+            _pendingChatClosures.remove(chatId);
+          }
+        }
 
-            debugPrintStack(
-              stackTrace: stackTrace,
-            );
-          },
-        ),
-      );
+        _activeChatIdThisSession = '';
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        await _startSupportBot(userId: userId, allowRecovery: false);
+        return;
+      }
 
-      debugPrint(
-        '✅ Requested new SalesIQ chat window',
-      );
-    } catch (error, stackTrace) {
-      debugPrint(
-        '❌ Failed to request new SalesIQ chat: $error',
-      );
-
-      debugPrintStack(
-        stackTrace: stackTrace,
+      // Preserve all other open chats; the SDK cannot safely attach a new
+      // bot to an already-running operator/unknown-bot conversation.
+      throw StateError(
+        'Another SalesIQ conversation is already active '
+            '(attender: ${attender.isEmpty ? "unknown" : attender}). '
+            'End it in SalesIQ before launching $_supportBotName.',
       );
     }
 
-    _releaseSupportLaunchLock();
+    // No active chat found despite 715; retry only once.
+    await _startSupportBot(userId: userId, allowRecovery: false);
   }
 
-  // ============================================================
-  // RELEASE TAP LOCK
-  // ============================================================
-
-  void _releaseSupportLaunchLock() {
-    Future<void>.delayed(
-      const Duration(milliseconds: 1200),
-          () {
-        _supportLaunchInProgress = false;
-
-        debugPrint(
-          'ℹ️ SalesIQ support launch lock released',
-        );
-      },
+  void _openChatWindow(String chatId) {
+    // The UI Future may complete only after closing the native screen.
+    unawaited(
+      ZohoSalesIQ.openChatWithID(chatId).then<void>(
+            (_) => debugPrint('ℹ️ Support chat window closed: $chatId'),
+        onError: (Object error, StackTrace stackTrace) {
+          debugPrint('❌ Could not display support chat $chatId: $error');
+          debugPrintStack(stackTrace: stackTrace);
+        },
+      ),
     );
   }
 
@@ -649,36 +931,51 @@ class SalesIQService {
   // CUSTOMER INFORMATION
   // ============================================================
 
-  Future<void> _updateVisitorInformationAfterLaunch({
+  // ============================================================
+  // PRE-CHAT + CUSTOMER INFORMATION
+  // ============================================================
+
+  void _disablePreChatForm() {
+    try {
+      ZohoSalesIQ.chat.setVisibility(
+        ZSIQChatComponent.preChatForm,
+        false,
+      );
+
+      debugPrint(
+        '✅ SalesIQ pre-chat Name/Email form disabled',
+      );
+    } catch (error, stackTrace) {
+      /*
+       * Never block support if a native SDK build rejects a UI
+       * configuration call.
+       */
+      debugPrint(
+        '⚠️ Unable to disable SalesIQ pre-chat form: $error',
+      );
+
+      debugPrintStack(
+        stackTrace: stackTrace,
+      );
+    }
+  }
+
+  void _applyVisitorInformationBeforeChat({
     required String userId,
     required String phone,
     required String userName,
     required String email,
-  }) async {
+  }) {
     /*
-     * Avoid repeatedly sending the same information whenever
-     * Support is tapped.
+     * Do not wait on these native Futures. In earlier testing some
+     * remained pending even though SalesIQ had already applied the
+     * visitor information.
+     *
+     * Re-running them on each Support tap is intentional so that a
+     * newly created conversation already knows the logged-in
+     * GoldDust customer's details.
      */
-    if (_visitorInformationStartedFor == userId) {
-      return;
-    }
-
     _visitorInformationStartedFor = userId;
-
-    /*
-     * Let Mobilisten finish registering/opening first.
-     */
-    await Future<void>.delayed(
-      const Duration(seconds: 2),
-    );
-
-    if (_registeredVisitorId != userId) {
-      return;
-    }
-
-    // ----------------------------------------------------------
-    // NAME
-    // ----------------------------------------------------------
 
     if (userName.isNotEmpty) {
       _runDetachedOperation(
@@ -688,10 +985,6 @@ class SalesIQService {
         ),
       );
     }
-
-    // ----------------------------------------------------------
-    // PHONE
-    // ----------------------------------------------------------
 
     if (phone.isNotEmpty) {
       _runDetachedOperation(
@@ -704,10 +997,6 @@ class SalesIQService {
       );
     }
 
-    // ----------------------------------------------------------
-    // EMAIL
-    // ----------------------------------------------------------
-
     if (email.isNotEmpty) {
       _runDetachedOperation(
         label: 'visitor email',
@@ -717,10 +1006,6 @@ class SalesIQService {
       );
     }
 
-    // ----------------------------------------------------------
-    // GOLDDUST USER ID
-    // ----------------------------------------------------------
-
     _runDetachedOperation(
       label: 'GoldDust user ID',
       operation: ZohoSalesIQ.setVisitorAddInfo(
@@ -728,10 +1013,6 @@ class SalesIQService {
         userId,
       ),
     );
-
-    // ----------------------------------------------------------
-    // APP PLATFORM
-    // ----------------------------------------------------------
 
     _runDetachedOperation(
       label: 'app platform',
@@ -742,7 +1023,7 @@ class SalesIQService {
     );
 
     debugPrint(
-      '✅ SalesIQ visitor-information updates started: '
+      '✅ SalesIQ visitor information pushed before chat: '
           'userId=$userId, '
           'phoneAvailable=${phone.isNotEmpty}, '
           'nameAvailable=${userName.isNotEmpty}, '
@@ -791,10 +1072,29 @@ class SalesIQService {
 
   Future<void> logoutCustomer() async {
     _supportLaunchInProgress = false;
+    for (final closure in _pendingChatClosures.values) {
+      if (!closure.isCompleted) closure.complete();
+    }
+    _pendingChatClosures.clear();
 
     _visitorInformationStartedFor = null;
+    _activeChatIdThisSession = '';
+    _didAttemptSessionRecovery = false;
 
     final prefs = await SharedPreferences.getInstance();
+
+    final supportUserId =
+    _currentGoldDustUserId.trim().isNotEmpty
+        ? _currentGoldDustUserId.trim()
+        : (_registeredVisitorId?.trim() ?? '');
+
+    if (supportUserId.isNotEmpty) {
+      await prefs.remove(
+        '$_activeChatPrefsKeyPrefix$supportUserId',
+      );
+    }
+
+    _currentGoldDustUserId = '';
 
     /*
      * Remove the locally remembered registration regardless
