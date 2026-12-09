@@ -34,6 +34,7 @@ class _ConfirmLocationMapScreenState extends State<ConfirmLocationMapScreen> {
 
   bool _isLoading = true;
   bool _isResolvingAddress = false;
+  bool _isConfirmingLocation = false;
   bool _manualPinSelected = true;
   LatLng? _currentLatLng;
   LatLng? _selectedLatLng;
@@ -182,26 +183,8 @@ class _ConfirmLocationMapScreenState extends State<ConfirmLocationMapScreen> {
       debugPrint('Longitude: ${position.longitude}');
       debugPrint('Accuracy: ${position.accuracy} metres');
 
-      final distance = ConsumerServiceArea.distanceKm(
-        position.latitude,
-        position.longitude,
-      );
-
-      final serviceAvailable =
-      ConsumerServiceArea.isServiceAvailable(
-        position.latitude,
-        position.longitude,
-      );
-
-      debugPrint(
-        'Distance from Sector 108: '
-            '${distance.toStringAsFixed(2)} km',
-      );
-
-      debugPrint(
-        'Service available: $serviceAvailable',
-      );
-
+      // Coverage is checked with fresh backend configuration when the
+      // customer confirms the selected service address, not the GPS fix.
       debugPrint('==================================');
 
       // Step 4: Update map location.
@@ -356,8 +339,9 @@ class _ConfirmLocationMapScreenState extends State<ConfirmLocationMapScreen> {
 
 
   Future<void> _confirmLocation() async {
-    final selected = _selectedLatLng;
+    if (!mounted || _isConfirmingLocation) return;
 
+    final selected = _selectedLatLng;
     if (selected == null) {
       _showSnack('Please select a location first.');
       return;
@@ -368,58 +352,77 @@ class _ConfirmLocationMapScreenState extends State<ConfirmLocationMapScreen> {
       return;
     }
 
-    final isServiceAvailable =
-    ConsumerServiceArea.isServiceAvailable(
-      selected.latitude,
-      selected.longitude,
-    );
-
-    final distance = ConsumerServiceArea.distanceKm(
-      selected.latitude,
-      selected.longitude,
-    );
-
-    debugPrint('========== LOCATION CONFIRMED ==========');
-    debugPrint('User: ${widget.userId}');
-    debugPrint('Latitude: ${selected.latitude}');
-    debugPrint('Longitude: ${selected.longitude}');
-    debugPrint('Distance: ${distance.toStringAsFixed(2)} km');
-    debugPrint('Service available: $isServiceAvailable');
+    setState(() => _isConfirmingLocation = true);
 
     try {
+      // Always refresh before classifying the confirmed service address.
+      final configOk = await ConsumerServiceArea.refreshConfiguration();
+      if (!mounted) return;
+
+      // Do not save a different pin or an address still being resolved.
+      if (_selectedLatLng != selected || _isResolvingAddress) {
+        _showSnack('Location changed. Please confirm your address again.');
+        return;
+      }
+
+      final isServiceAvailable = configOk &&
+          ConsumerServiceArea.isServiceAvailable(
+            selected.latitude,
+            selected.longitude,
+          );
+      final title = _locationTitle;
+      final line = _locationLine;
+
+      if (configOk) {
+        debugPrint('Service radius: ${ConsumerServiceArea.serviceRadiusKm} km');
+        debugPrint('Service available: $isServiceAvailable');
+      } else {
+        debugPrint('Service configuration unavailable; Home will retry.');
+      }
+
+      // Save valid selected addresses even if outside coverage or offline.
+      // HomeView independently refreshes configuration and preserves access
+      // for existing customers. A failed check never authorizes a new booking.
       final prefs = await SharedPreferences.getInstance();
-
+      if (!mounted) return;
       final key = 'consumer_service_location_${widget.userId}';
-
-      await prefs.setStringList(key, [
+      final saved = await prefs.setStringList(key, [
         selected.latitude.toString(),
         selected.longitude.toString(),
-        _locationTitle,
-        _locationLine,
+        title,
+        line,
       ]);
+      if (!mounted) return;
+      if (!saved) {
+        _showSnack('Unable to save the address. Please try again.');
+        return;
+      }
+
+      Get.offNamed(
+        AppRoutes.home,
+        arguments: {
+          'userId': widget.userId,
+          'isServiceAvailable': isServiceAvailable,
+          'locationTitle': title,
+          'locationLine': line,
+          'locationMessage': !configOk
+              ? 'Unable to check service availability right now. Please try again.'
+              : isServiceAvailable
+              ? 'Service available in your area'
+              : 'This location is outside our service area. '
+              'We will be expanding soon.',
+          'latitude': selected.latitude,
+          'longitude': selected.longitude,
+        },
+      );
     } catch (e) {
-      debugPrint('Failed to save selected location: $e');
-      _showSnack('Unable to save the address. Please try again.');
-      return;
+      debugPrint('Failed to confirm selected location: $e');
+      _showSnack('Unable to confirm the address. Please try again.');
+    } finally {
+      if (mounted) {
+        setState(() => _isConfirmingLocation = false);
+      }
     }
-
-    if (!mounted) return;
-
-    Get.offNamed(
-      AppRoutes.home,
-      arguments: {
-        'userId': widget.userId,
-        'isServiceAvailable': isServiceAvailable,
-        'locationTitle': _locationTitle,
-        'locationLine': _locationLine,
-        'locationMessage': isServiceAvailable
-            ? 'Service available in your area'
-            : 'This location is outside our service area. '
-            'We will be expanding soon.',
-        'latitude': selected.latitude,
-        'longitude': selected.longitude,
-      },
-    );
   }
 
 
@@ -447,38 +450,41 @@ class _ConfirmLocationMapScreenState extends State<ConfirmLocationMapScreen> {
           : Stack(
         children: [
           Positioned.fill(
-            child: GoogleMap(
-              initialCameraPosition: CameraPosition(
-                target: initialTarget,
-                zoom: 17,
+            child: AbsorbPointer(
+              absorbing: _isConfirmingLocation,
+              child: GoogleMap(
+                initialCameraPosition: CameraPosition(
+                  target: initialTarget,
+                  zoom: 17,
+                ),
+                myLocationEnabled: _currentLatLng != null,
+                myLocationButtonEnabled: false,
+                zoomControlsEnabled: false,
+                compassEnabled: false,
+                mapToolbarEnabled: false,
+                onMapCreated: (controller) async {
+                  _mapController = controller;
+
+                  final selected = _selectedLatLng ?? _defaultNoidaLatLng;
+
+                  debugPrint(
+                    '🗺️ Map created. Moving camera to: '
+                        '${selected.latitude}, ${selected.longitude}',
+                  );
+
+                  await Future.delayed(const Duration(milliseconds: 300));
+                  await _moveCameraTo(selected);
+                },
+                onCameraMove: (position) {
+                  _selectedLatLng = position.target;
+                },
+                onCameraIdle: () {
+                  final selected = _selectedLatLng;
+                  if (selected != null) {
+                    _resolveAddress(selected);
+                  }
+                },
               ),
-              myLocationEnabled: _currentLatLng != null,
-              myLocationButtonEnabled: false,
-              zoomControlsEnabled: false,
-              compassEnabled: false,
-              mapToolbarEnabled: false,
-              onMapCreated: (controller) async {
-                _mapController = controller;
-
-                final selected = _selectedLatLng ?? _defaultNoidaLatLng;
-
-                debugPrint(
-                  '🗺️ Map created. Moving camera to: '
-                      '${selected.latitude}, ${selected.longitude}',
-                );
-
-                await Future.delayed(const Duration(milliseconds: 300));
-                await _moveCameraTo(selected);
-              },
-              onCameraMove: (position) {
-                _selectedLatLng = position.target;
-              },
-              onCameraIdle: () {
-                final selected = _selectedLatLng;
-                if (selected != null) {
-                  _resolveAddress(selected);
-                }
-              },
             ),
           ),
 
@@ -547,7 +553,7 @@ class _ConfirmLocationMapScreenState extends State<ConfirmLocationMapScreen> {
             right: 18,
             bottom: 180,
             child: GestureDetector(
-              onTap: _goToCurrentLocation,
+              onTap: _isConfirmingLocation ? null : _goToCurrentLocation,
               child: SizedBox(
                 width: 116,
                 height: 52,
@@ -705,7 +711,9 @@ class _ConfirmLocationMapScreenState extends State<ConfirmLocationMapScreen> {
             width: double.infinity,
             height: 54,
             child: ElevatedButton(
-              onPressed: _isResolvingAddress ? null : _confirmLocation,
+              onPressed: _isResolvingAddress || _isConfirmingLocation
+                  ? null
+                  : _confirmLocation,
               style: ElevatedButton.styleFrom(
                 backgroundColor: const Color(0xFFFFB72B),
                 foregroundColor: Colors.black,
@@ -714,9 +722,9 @@ class _ConfirmLocationMapScreenState extends State<ConfirmLocationMapScreen> {
                   borderRadius: BorderRadius.circular(27),
                 ),
               ),
-              child: const Text(
-                'Confirm Location',
-                style: TextStyle(
+              child: Text(
+                _isConfirmingLocation ? 'Checking availability...' : 'Confirm Location',
+                style: const TextStyle(
                   fontSize: 15,
                   fontWeight: FontWeight.w900,
                 ),

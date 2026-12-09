@@ -66,7 +66,7 @@ class HomeView extends StatefulWidget {
   State<HomeView> createState() => _HomeViewState();
 }
 
-class _HomeViewState extends State<HomeView> {
+class _HomeViewState extends State<HomeView> with WidgetsBindingObserver {
   // TEMPORARY SUPPORT ROUTING
   // false = WhatsApp
   // true  = SalesIQ
@@ -75,6 +75,8 @@ class _HomeViewState extends State<HomeView> {
   bool _serviceAvailable = false;
   bool _checkingStartupLocation = true;
   bool _locationCheckFailed = false;
+  bool _serviceConfigFailed = false;
+  bool _locationCheckInProgress = false;
   String _detectedLocationTitle = 'Detecting location...';
   String _detectedLocationLine = '';
   String _detectedLocationMessage = '';
@@ -87,6 +89,22 @@ class _HomeViewState extends State<HomeView> {
 
 
   Future<void> _checkStartupLocation() async {
+    if (!mounted || _locationCheckInProgress) return;
+    _locationCheckInProgress = true;
+    setState(() {
+      _checkingStartupLocation = true;
+      _serviceAvailable = false;
+    });
+    try {
+      await _checkLocationWithLatestConfig();
+      if (mounted) _maybeOpenDeepLinkedBookExpert();
+    } finally {
+      _locationCheckInProgress = false;
+    }
+  }
+
+  Future<void> _checkLocationWithLatestConfig() async {
+    final configOk = await ConsumerServiceArea.refreshConfiguration();
     if (!mounted) return;
 
     final userId = widget.userId.trim();
@@ -99,7 +117,7 @@ class _HomeViewState extends State<HomeView> {
     }) {
       if (!mounted) return;
 
-      final available = ConsumerServiceArea.isServiceAvailable(
+      final available = configOk && ConsumerServiceArea.isServiceAvailable(
         latitude,
         longitude,
       );
@@ -120,34 +138,32 @@ class _HomeViewState extends State<HomeView> {
         _serviceAvailable = available;
         _checkingStartupLocation = false;
         _locationCheckFailed = false;
+        _serviceConfigFailed = !configOk;
         _detectedLatitude = latitude;
         _detectedLongitude = longitude;
         _detectedLocationTitle = title;
         _detectedLocationLine = line;
-        _detectedLocationMessage = available
+        _detectedLocationMessage = !configOk
+            ? 'Unable to check service availability right now. Please try again.'
+            : available
             ? 'Service available in your area'
             : 'This location is outside our service area. '
             'We will be expanding soon.';
       });
     }
 
-    // Priority 1: Newly confirmed location from navigation.
-    if (widget.latitude != null &&
-        widget.longitude != null &&
-        ConsumerServiceArea.isServiceAvailable(
-          widget.latitude!,
-          widget.longitude!,
-        ) == true) {
+    // Recheck the already selected address on refresh/resume, without GPS.
+    if (_detectedLatitude != null && _detectedLongitude != null) {
       applyLocation(
-        latitude: widget.latitude!,
-        longitude: widget.longitude!,
-        title: widget.locationTitle,
-        line: widget.locationLine,
+        latitude: _detectedLatitude!,
+        longitude: _detectedLongitude!,
+        title: _detectedLocationTitle,
+        line: _detectedLocationLine,
       );
       return;
     }
 
-    // Also accept valid coordinates outside service coverage.
+    // Priority 1: Newly confirmed location from navigation, inside or outside coverage.
     if (widget.latitude != null &&
         widget.longitude != null &&
         widget.latitude!.isFinite &&
@@ -220,6 +236,7 @@ class _HomeViewState extends State<HomeView> {
       setState(() {
         _checkingStartupLocation = false;
         _locationCheckFailed = true;
+        _serviceConfigFailed = false;
         _serviceAvailable = false;
         _detectedLocationTitle = 'Select your location';
         _detectedLocationLine = '';
@@ -301,6 +318,7 @@ class _HomeViewState extends State<HomeView> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
 
     _transformScrollController = ScrollController();
     _startTransformCarousel();
@@ -314,7 +332,15 @@ class _HomeViewState extends State<HomeView> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_checkStartupLocation());
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _transformCarouselTimer?.cancel();
     _locationSearchDebounce?.cancel();
     _locationSearchController.dispose();
@@ -711,6 +737,20 @@ class _HomeViewState extends State<HomeView> {
     }
   }
 
+  bool _canStartNewBooking() {
+    if (!_checkingStartupLocation && !_serviceConfigFailed && _serviceAvailable) {
+      return true;
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(_checkingStartupLocation || _serviceConfigFailed
+            ? 'Please check service availability first.'
+            : 'Please select an address within our service area.')),
+      );
+    }
+    return false;
+  }
+
   void _handleShopTap() {
     if (hasActivePlan && _activeBooking != null) {
       final booking = _normalizeBookingForSubscriptionDetails(_activeBooking!);
@@ -751,6 +791,7 @@ class _HomeViewState extends State<HomeView> {
       return;
     }
 
+    if (!_canStartNewBooking()) return;
     Get.toNamed(
       AppRoutes.scheduleBooking,
       arguments: _resolvedUserId.isNotEmpty ? _resolvedUserId : widget.userId,
@@ -1349,6 +1390,9 @@ class _HomeViewState extends State<HomeView> {
       return;
     }
 
+    if (_activeBooking == null &&
+        (_checkingStartupLocation || _isFetchingSubscription ||
+            _serviceConfigFailed || !_serviceAvailable)) return;
     _deepLinkBookExpertHandled = true;
 
     // Existing subscriber:
@@ -1383,6 +1427,7 @@ class _HomeViewState extends State<HomeView> {
             'Opening Book Expert Visit for userId=$userId',
       );
 
+      if (!_canStartNewBooking()) return;
       Get.toNamed(
         AppRoutes.scheduleBooking,
         arguments: {
@@ -3070,18 +3115,14 @@ class _HomeViewState extends State<HomeView> {
   }
 
   Future<void> _handleRefresh() async {
-    final futures = <Future<void>>[];
-
+    await Future.wait([
+      _checkStartupLocation(),
+      _fetchActiveSubscription(),
+    ]);
+    if (!mounted) return;
     if (_effectiveServiceAvailable) {
-      futures.add(_fetchActiveSubscription());
-      futures.add(
-        _flashSaleKey.currentState?.refresh(silent: true) ??
-            Future<void>.value(),
-      );
-    }
-
-    if (futures.isNotEmpty) {
-      await Future.wait(futures);
+      await (_flashSaleKey.currentState?.refresh(silent: true) ??
+          Future<void>.value());
     }
   }
 
@@ -3505,6 +3546,7 @@ class _HomeViewState extends State<HomeView> {
                       onPressed: hasActivePlan || hasPendingExpertVisit
                           ? _handleRescheduleTap
                           : () {
+                        if (!_canStartNewBooking()) return;
                         Get.toNamed(
                           AppRoutes.scheduleBooking,
                           arguments: _resolvedUserId.isNotEmpty
@@ -4349,6 +4391,7 @@ class _HomeViewState extends State<HomeView> {
           icon: Icons.calendar_month_outlined,
           title: 'Book a Visit',
           onTap: () {
+            if (!_canStartNewBooking()) return;
             Get.toNamed(
               AppRoutes.scheduleBooking,
               arguments:
@@ -4452,7 +4495,9 @@ class _HomeViewState extends State<HomeView> {
             ),
             const SizedBox(height: 16),
             Text(
-              _locationCheckFailed
+              _serviceConfigFailed
+                  ? 'Unable to check service availability'
+                  : _locationCheckFailed
                   ? 'Select your location'
                   : 'Currently not available in your location',
               textAlign: TextAlign.center,
@@ -4467,7 +4512,7 @@ class _HomeViewState extends State<HomeView> {
               _detectedLocationMessage.isEmpty
                   ? _locationCheckFailed
                   ? 'Allow location access or choose your service address manually.'
-                  : 'Our gardening service is available within 10 km of our Sector 108 hub.'
+                  : 'Our gardening service is available within ${ConsumerServiceArea.serviceRadiusKm.toStringAsFixed(ConsumerServiceArea.serviceRadiusKm % 1 == 0 ? 0 : 1)} km of ${ConsumerServiceArea.serviceAreaName}.'
                   : _detectedLocationMessage,
               textAlign: TextAlign.center,
               style: const TextStyle(
@@ -4478,9 +4523,11 @@ class _HomeViewState extends State<HomeView> {
             ),
             const SizedBox(height: 18),
             Text(
-              _locationCheckFailed
+              _serviceConfigFailed
+                  ? 'Check your internet connection and retry.'
+                  : _locationCheckFailed
                   ? 'We could not determine your location automatically.'
-                  : 'We currently serve locations within a 10 km radius of our Sector 108 hub. Please check back as we expand.',
+                  : 'We currently serve locations within a ${ConsumerServiceArea.serviceRadiusKm.toStringAsFixed(ConsumerServiceArea.serviceRadiusKm % 1 == 0 ? 0 : 1)} km radius of ${ConsumerServiceArea.serviceAreaName}. Please check back as we expand.',
               textAlign: TextAlign.center,
               style: TextStyle(
                 fontSize: 14,
@@ -4489,6 +4536,12 @@ class _HomeViewState extends State<HomeView> {
               ),
             ),
             const SizedBox(height: 18),
+            if (_serviceConfigFailed)
+              OutlinedButton.icon(
+                onPressed: _checkStartupLocation,
+                icon: const Icon(Icons.refresh),
+                label: const Text('Retry availability check'),
+              ),
             OutlinedButton.icon(
               onPressed: _showLocationSelector,
               icon: const Icon(Icons.edit_location_alt_outlined),
@@ -5247,6 +5300,7 @@ class _HomeViewState extends State<HomeView> {
                 onTap: hasActivePlan || hasPendingExpertVisit
                     ? _handleRescheduleTap
                     : () {
+                  if (!_canStartNewBooking()) return;
                   Get.toNamed(
                     AppRoutes.scheduleBooking,
                     arguments: _resolvedUserId.isNotEmpty

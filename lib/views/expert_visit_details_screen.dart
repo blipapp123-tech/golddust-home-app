@@ -472,6 +472,56 @@ class _ExpertVisitDetailsScreenState extends State<ExpertVisitDetailsScreen>
     }
   }
 
+  // Prefer the backend's creation/update timestamp, not list position.
+  // Older API responses may omit timestamps; in that case the last returned
+  // recommendation is used as an append-order fallback (see warning below).
+  DateTime? _recommendationTimestamp(Map<String, dynamic> recommendation) {
+    const keys = [
+      'createdAt', 'created_at', 'Created_At', 'createdOn',
+      'updatedAt', 'updated_at', 'Updated_At', 'timestamp',
+      'recommendationDate', 'recommendedAt', 'submittedAt',
+    ];
+    for (final key in keys) {
+      final value = recommendation[key];
+      if (value == null) continue;
+      if (value is num) {
+        final millis = value >= 100000000000 ? value.toInt() : value.toInt() * 1000;
+        return DateTime.fromMillisecondsSinceEpoch(millis, isUtc: true);
+      }
+      final raw = value.toString().trim();
+      if (raw.isEmpty) continue;
+      final parsed = DateTime.tryParse(raw);
+      if (parsed != null) return parsed;
+      final numeric = num.tryParse(raw);
+      if (numeric != null) {
+        final millis = numeric >= 100000000000 ? numeric.toInt() : numeric.toInt() * 1000;
+        return DateTime.fromMillisecondsSinceEpoch(millis, isUtc: true);
+      }
+    }
+    return null;
+  }
+
+  Map<String, dynamic>? _latestRecommendation(List<dynamic> data) {
+    Map<String, dynamic>? latest;
+    DateTime? latestTime;
+    Map<String, dynamic>? lastReturned;
+    for (final item in data) {
+      if (item is! Map) continue;
+      final recommendation = Map<String, dynamic>.from(item);
+      lastReturned = recommendation;
+      final date = _recommendationTimestamp(recommendation);
+      if (date != null && (latestTime == null || date.isAfter(latestTime))) {
+        latest = recommendation;
+        latestTime = date;
+      }
+    }
+    if (latestTime == null && lastReturned != null && data.length > 1) {
+      debugPrint('WARNING: Recommendation API has no timestamp; using final returned entry. '
+          'Add createdAt to API response to guarantee latest ordering.');
+    }
+    return latest ?? lastReturned;
+  }
+
   Future<void> _fetchRecommendations() async {
     if (!mounted) return;
 
@@ -487,8 +537,12 @@ class _ExpertVisitDetailsScreenState extends State<ExpertVisitDetailsScreen>
 
       if (!mounted) return;
 
+      final latest = _latestRecommendation(data);
+      debugPrint('Recommendation records fetched: ${data.length}; shown: ${latest == null ? 0 : 1}');
       setState(() {
-        _recommendations = data;
+        _recommendations = latest == null ? <dynamic>[] : <dynamic>[latest];
+        _selectedSlotIndices.clear();
+        _isPaying.clear();
 
         for (int i = 0; i < _recommendations.length; i++) {
           _selectedSlotIndices[i] = <int>{};
@@ -3292,3 +3346,4 @@ class _ExpertVisitDetailsScreenState extends State<ExpertVisitDetailsScreen>
     );
   }
 }
+

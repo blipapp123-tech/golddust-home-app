@@ -50,7 +50,7 @@ class _ScheduleBookingViewState extends State<ScheduleBookingView> {
 
   Map<String, dynamic> _availabilityData = {};
   List<DateTime> _availableDates = [];
-  int _selectedExpertIndex = 0;
+
   String? _selectedDate;
   String? _selectedSlot;
 
@@ -165,24 +165,6 @@ class _ScheduleBookingViewState extends State<ScheduleBookingView> {
     ];
 
     return days[date.weekday - 1];
-  }
-
-  String _expertPhotoUrl(String expertName) {
-    final name = expertName.trim().toLowerCase();
-
-    final photos = {
-      'sameet':
-      'https://supervisormaalitask.s3.ap-south-1.amazonaws.com/employee-docs/KLHE00002/Sameet_Mugshot.png',
-
-      'keshav':
-      'https://supervisormaalitask.s3.ap-south-1.amazonaws.com/employee-docs/KLHE00004/Keshav_Mugshot.png',
-
-      'sajan': 'https://supervisormaalitask.s3.ap-south-1.amazonaws.com/employee-docs/KLHE00001/Sajan_MugShot.png',
-      'vinay': 'https://supervisormaalitask.s3.ap-south-1.amazonaws.com/employee-docs/KLS00003/Vinay_MugShot.png',
-      'basant': 'https://supervisormaalitask.s3.ap-south-1.amazonaws.com/employee-docs/KLS00002/Basant_MugShot.png',
-    };
-
-    return photos[name] ?? '';
   }
 
   bool _isTomorrow(DateTime date) {
@@ -553,7 +535,6 @@ class _ScheduleBookingViewState extends State<ScheduleBookingView> {
           const SizedBox(height: 14),
           _buildSlotSelector(),
           const SizedBox(height: 24),
-          _buildExpertAssuranceCard(),
           const SizedBox(height: 110),
         ],
       ),
@@ -835,164 +816,6 @@ class _ScheduleBookingViewState extends State<ScheduleBookingView> {
     );
   }
 
-  Widget _buildExpertAssuranceCard() {
-    final experts = [
-      {
-        'name': 'Keshav',
-        'subtitle': 'Plant-care Consultant',
-      },
-      {
-        'name': 'Sameet',
-        'subtitle': 'Plant-care Consultant',
-      },
-      {
-        'name': 'Sajan',
-        'subtitle': 'Plant-care Consultant',
-      },
-      {
-        'name': 'Vinay',
-        'subtitle': 'Plant-care Consultant',
-      },
-      {
-        'name': 'Basant',
-        'subtitle': 'Plant-care Consultant',
-      },
-    ];
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          'Our Experts',
-          style: AppTextStyles.sectionTitle.copyWith(
-            fontWeight: FontWeight.w600,
-            color: _darkGreen,
-          ),
-        ),
-        const SizedBox(height: 12),
-
-        GridView.builder(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          itemCount: experts.length,
-          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: 2,
-            crossAxisSpacing: 12,
-            mainAxisSpacing: 12,
-            childAspectRatio: 0.78,
-          ),
-          itemBuilder: (context, index) {
-            final expert = experts[index];
-            final isSelected = _selectedExpertIndex == index;
-            final name = expert['name']!;
-            final photoUrl = _expertPhotoUrl(name);
-
-            return GestureDetector(
-              onTap: () {
-                setState(() {
-                  _selectedExpertIndex = index;
-                });
-              },
-              child: LiquidGlassInstructionCard(
-                radius: 24,
-                minHeight: 184,
-                padding: const EdgeInsets.fromLTRB(12, 14, 12, 14),
-                child: Column(
-                  children: [
-                    Stack(
-                      children: [
-                        Container(
-                          width: 68,
-                          height: 68,
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFEAF8EF),
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: isSelected
-                                  ? _gold.withOpacity(0.75)
-                                  : Colors.white.withOpacity(0.8),
-                              width: isSelected ? 2 : 1,
-                            ),
-                          ),
-                          clipBehavior: Clip.antiAlias,
-                          child: photoUrl.trim().isNotEmpty
-                              ? Image.network(
-                            photoUrl,
-                            fit: BoxFit.cover,
-                            errorBuilder: (_, __, ___) => const Icon(
-                              Icons.person_rounded,
-                              size: 38,
-                              color: _darkGreen,
-                            ),
-                          )
-                              : const Icon(
-                            Icons.person_rounded,
-                            size: 38,
-                            color: _darkGreen,
-                          ),
-                        ),
-                        Positioned(
-                          right: 0,
-                          bottom: 0,
-                          child: Container(
-                            width: 22,
-                            height: 22,
-                            decoration: const BoxDecoration(
-                              color: _gold,
-                              shape: BoxShape.circle,
-                            ),
-                            child: const Icon(
-                              Icons.verified_rounded,
-                              size: 14,
-                              color: _darkGreen,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Text(
-                      name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      textAlign: TextAlign.center,
-                      style: AppTextStyles.bodyLarge.copyWith(
-                        fontWeight: FontWeight.w900,
-                        color: isSelected ? _gold : _darkGreen,
-                      ),
-                    ),
-                    const SizedBox(height: 5),
-                    Text(
-                      'Our Expert',
-                      maxLines: 2,
-                      textAlign: TextAlign.center,
-                      style: AppTextStyles.caption.copyWith(
-                        height: 1.2,
-                        fontWeight: FontWeight.w800,
-                        color: AppColors.textPrimary,
-                      ),
-                    ),
-                    const SizedBox(height: 5),
-                    Text(
-                      expert['subtitle']!,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      textAlign: TextAlign.center,
-                      style: AppTextStyles.tiny.copyWith(
-                        height: 1.25,
-                        fontWeight: FontWeight.w600,
-                        color: AppColors.textSecondary,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        ),
-      ],
-    );
-  }
 
   Widget _buildBottomConfirmButton() {
     return Container(
