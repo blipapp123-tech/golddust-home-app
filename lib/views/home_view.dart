@@ -1,3 +1,4 @@
+import '../widgets/garden_activity_feed.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
@@ -67,6 +68,7 @@ class HomeView extends StatefulWidget {
 }
 
 class _HomeViewState extends State<HomeView> with WidgetsBindingObserver {
+  int _plantCareRefreshVersion = 0;
   // TEMPORARY SUPPORT ROUTING
   // false = WhatsApp
   // true  = SalesIQ
@@ -3165,7 +3167,7 @@ class _HomeViewState extends State<HomeView> with WidgetsBindingObserver {
           SafeArea(
             child: RefreshIndicator(
               color: AppColors.primaryColor,
-              onRefresh: _handleRefresh,
+              onRefresh: () async { if (mounted) setState(() => _plantCareRefreshVersion++); await _handleRefresh(); },
               child: CustomScrollView(
                 physics: const AlwaysScrollableScrollPhysics(),
                 slivers: [
@@ -3198,6 +3200,7 @@ class _HomeViewState extends State<HomeView> with WidgetsBindingObserver {
                             hasActivePlan &&
                             _activeBooking != null) ...[
                           _buildCurrentSubscriptionCard(_activeBooking!),
+                          GardenActivityFeed(userId: _resolvedUserId.isNotEmpty ? _resolvedUserId : widget.userId, refreshVersion: _plantCareRefreshVersion),
                           const SizedBox(height: 18),
                         ],
 

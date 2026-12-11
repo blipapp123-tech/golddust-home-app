@@ -1,3 +1,4 @@
+import '../widgets/plant_care_plan_widget.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ui';
@@ -67,6 +68,8 @@ class SubscriptionDetailsScreen extends StatefulWidget {
 
 class _SubscriptionDetailsScreenState extends State<SubscriptionDetailsScreen>
     with WidgetsBindingObserver {
+  int _plantCareRefreshVersion = 0;
+  int _subscriptionTab = 0;
   int _selectedDateIndex = -1;
   //bool _isSkipping = false;
   bool _isCancellingPlan = false;
@@ -4950,10 +4953,59 @@ class _SubscriptionDetailsScreenState extends State<SubscriptionDetailsScreen>
             ),
           ],
         ),
-        body: RefreshIndicator(
-          onRefresh: _refreshScreenData,
+        body: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 8, 18, 10),
+              child: LiquidGlassInstructionCard(
+                radius: 20,
+                minHeight: 0,
+                padding: const EdgeInsets.all(5),
+                child: Row(children: [
+                  for (var index = 0; index < 2; index++)
+                    Expanded(
+                      child: Semantics(
+                        selected: _subscriptionTab == index,
+                        button: true,
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(15),
+                          onTap: () => setState(() => _subscriptionTab = index),
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 180),
+                            padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 4),
+                            decoration: BoxDecoration(
+                              color: _subscriptionTab == index ? _darkGreen : Colors.transparent,
+                              borderRadius: BorderRadius.circular(15),
+                            ),
+                            child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                              Icon(index == 0 ? Icons.calendar_month_rounded : Icons.eco_rounded,
+                                  size: 17, color: _subscriptionTab == index ? _gold : _darkGreen),
+                              const SizedBox(width: 6),
+                              Flexible(child: Text(index == 0 ? 'Overview' : 'Garden Care',
+                                textAlign: TextAlign.center,
+                                style: AppTextStyles.body.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                  color: _subscriptionTab == index ? Colors.white : _darkGreen,
+                                ),
+                              )),
+                            ]),
+                          ),
+                        ),
+                      ),
+                    ),
+                ]),
+              ),
+            ),
+            Expanded(child: IndexedStack(
+              index: _subscriptionTab,
+              children: [
+                RefreshIndicator(
+          onRefresh: () async { if (mounted) setState(() => _plantCareRefreshVersion++); await _refreshScreenData(); },
           color: AppColors.primaryColor,
           child: ListView(
+            key: const PageStorageKey('subscription-overview'),
+            primary: false,
+            physics: const AlwaysScrollableScrollPhysics(),
             padding: const EdgeInsets.fromLTRB(18, 8, 18, 24),
             children: [
               _currentPlanCard(
@@ -5007,6 +5059,26 @@ class _SubscriptionDetailsScreenState extends State<SubscriptionDetailsScreen>
               const SizedBox(height: 18),
             ],
           ),
+        ),
+                RefreshIndicator(
+                  color: AppColors.primaryColor,
+                  onRefresh: () async {
+                    if (mounted) setState(() => _plantCareRefreshVersion++);
+                    await _refreshScreenData();
+                  },
+                  child: ListView(
+                    key: const PageStorageKey('subscription-garden-care'),
+                    primary: false,
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    padding: const EdgeInsets.fromLTRB(18, 8, 18, 24),
+                    children: [
+                      PlantCarePlanWidget(userId: widget.userId, refreshVersion: _plantCareRefreshVersion),
+                    ],
+                  ),
+                ),
+              ],
+            )),
+          ],
         ),
       ),
     );
